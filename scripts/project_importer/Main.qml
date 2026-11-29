@@ -265,13 +265,78 @@ ApplicationWindow {
                         currentIndex: window.bridge.selectedInstrumentIndex
                         enabled: !window.bridge.busy
                         model: window.bridge.instrumentLabels
-                        onActivated: window.bridge.selectedInstrumentIndex = instrumentCombo.currentIndex
+                        onActivated: function (index) {
+                            window.bridge.selectedInstrumentIndex = index;
+                        }
+                    }
+
+                    Button {
+                        enabled: !window.bridge.busy && window.bridge.selectedInstrumentIndex > 0
+                        text: "全 MIDI トラックに適用"
+                        onClicked: window.bridge.applyInstrumentToExistingTracks()
                     }
 
                     Button {
                         enabled: !window.bridge.busy
                         text: "音源一覧を更新"
                         onClicked: window.bridge.refreshInstruments()
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+
+                    Button {
+                        id: togglePresetSaveBtn
+
+                        property bool expanded: false
+
+                        flat: true
+                        text: expanded ? "▼ 音色プリセットを新規保存 (隠す)" : "▶ 音色プリセットを新規保存..."
+                        onClicked: expanded = !expanded
+                    }
+
+                    Item {
+                        Layout.fillWidth: true
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    visible: togglePresetSaveBtn.expanded
+
+                    Label {
+                        text: "保存元トラック:"
+                    }
+
+                    ComboBox {
+                        id: saveTrackCombo
+
+                        Layout.preferredWidth: 200
+                        currentIndex: window.bridge.selectedSaveTrackIndex
+                        enabled: !window.bridge.busy
+                        model: window.bridge.sessionTrackLabels
+                        onActivated: function (index) {
+                            window.bridge.selectedSaveTrackIndex = index;
+                        }
+                    }
+
+                    TextField {
+                        id: presetNameField
+
+                        Layout.fillWidth: true
+                        enabled: !window.bridge.busy
+                        placeholderText: "プリセット名 (例: ivory_piano)"
+                        selectByMouse: true
+                        text: window.bridge.presetSaveName
+                        onTextEdited: window.bridge.presetSaveName = presetNameField.text
+                    }
+
+                    Button {
+                        enabled: !window.bridge.busy
+                        text: "プリセット保存"
+                        onClicked: window.bridge.saveCurrentTrackPreset()
                     }
                 }
 

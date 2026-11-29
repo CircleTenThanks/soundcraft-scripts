@@ -12,9 +12,12 @@ from scripts.common.qml_host import run_qml_app
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.project_importer.logic import (
     InstrumentPlugin,
+    apply_instrument_to_existing_tracks,
     import_project_assets,
     inspect_midi_file,
     list_instrument_plugins,
+    list_instrument_tracks,
+    save_track_preset,
 )
 
 
@@ -31,12 +34,15 @@ class ProjectImporterBridge(QObject):
     targetBpmTextChanged = Signal()
     instrumentListChanged = Signal()
     selectedInstrumentIndexChanged = Signal()
+    sessionTracksChanged = Signal()
+    selectedSaveTrackIndexChanged = Signal()
+    presetSaveNameChanged = Signal()
     busyChanged = Signal()
     logTextChanged = Signal()
 
     _logAppended = Signal(str)
     _taskFinished = Signal()
-    _instrumentsLoaded = Signal(list)
+    _instrumentsLoaded = Signal(list, list)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -56,9 +62,13 @@ class ProjectImporterBridge(QObject):
         self._target_bpm_text = "120.00"
         self._tempo_initialized_from_midi = False
 
-        self._instrument_ids: list[str | None] = [None]
+        self._instrument_options: list[InstrumentPlugin | None] = [None]
         self._instrument_labels: list[str] = ["既定 (変更しない)"]
         self._selected_instrument_index = 0
+        self._session_track_ids: list[int] = []
+        self._session_track_labels: list[str] = ["(インストゥルメンタルトラックなし)"]
+        self._selected_save_track_index = 0
+        self._preset_save_name = ""
 
         self._busy = False
         self._log_text = ""
@@ -80,9 +90,13 @@ class ProjectImporterBridge(QObject):
         self._busy = False
         self.busyChanged.emit()
 
-    @Slot(list)
-    def _on_instruments_loaded(self, plugins: list[InstrumentPlugin]) -> None:
-        self._instrument_ids = [None, *[p.id for p in plugins]]
+    @Slot(list, list)
+    def _on_instruments_loaded(
+        self,
+        plugins: list[InstrumentPlugin],
+        session_tracks: list[tuple[int, str]],
+    ) -> None:
+        self._instrument_options = [None, *plugins]
         self._instrument_labels = [
             "既定 (変更しない)",
             *[p.display_label for p in plugins],
@@ -90,7 +104,18 @@ class ProjectImporterBridge(QObject):
         self._selected_instrument_index = 0
         self.instrumentListChanged.emit()
         self.selectedInstrumentIndexChanged.emit()
-        self._append_log(f"音源一覧を取得しました（{len(plugins)} 件）。")
+
+        if session_tracks:
+            self._session_track_ids = [tid for tid, _ in session_tracks]
+            self._session_track_labels = [f"{name} (id:{tid})" for tid, name in session_tracks]
+        else:
+            self._session_track_ids = []
+            self._session_track_labels = ["(インストゥルメンタルトラックなし)"]
+        self._selected_save_track_index = 0
+        self.sessionTracksChanged.emit()
+        self.selectedSaveTrackIndexChanged.emit()
+
+        self._append_log(f"音源・プリセット一覧を取得しました（{len(plugins)} 件）。")
 
     @Property(int, notify=portChanged)
     def port(self) -> int:
@@ -198,9 +223,36 @@ class ProjectImporterBridge(QObject):
 
     @selectedInstrumentIndex.setter
     def selectedInstrumentIndex(self, value: int) -> None:
-        if 0 <= value < len(self._instrument_ids) and self._selected_instrument_index != value:
+        if 0 <= value < len(self._instrument_options) and self._selected_instrument_index != value:
             self._selected_instrument_index = value
             self.selectedInstrumentIndexChanged.emit()
+
+    @Property("QStringList", notify=sessionTracksChanged)
+    def sessionTrackLabels(self) -> list[str]:
+        return self._session_track_labels
+
+    @Property(int, notify=selectedSaveTrackIndexChanged)
+    def selectedSaveTrackIndex(self) -> int:
+        return self._selected_save_track_index
+
+    @selectedSaveTrackIndex.setter
+    def selectedSaveTrackIndex(self, value: int) -> None:
+        if (
+            0 <= value < len(self._session_track_labels)
+            and self._selected_save_track_index != value
+        ):
+            self._selected_save_track_index = value
+            self.selectedSaveTrackIndexChanged.emit()
+
+    @Property(str, notify=presetSaveNameChanged)
+    def presetSaveName(self) -> str:
+        return self._preset_save_name
+
+    @presetSaveName.setter
+    def presetSaveName(self, value: str) -> None:
+        if self._preset_save_name != value:
+            self._preset_save_name = value
+            self.presetSaveNameChanged.emit()
 
     @Property(bool, notify=busyChanged)
     def busy(self) -> bool:
@@ -269,7 +321,7 @@ class ProjectImporterBridge(QObject):
 
     @Slot()
     def refreshInstruments(self) -> None:
-        """起動中の SoundCraft から利用可能な音源一覧を非同期取得する。"""
+        """起動中の SoundCraft から利用可能な音源・トラック一覧を非同期取得する。"""
         if self._busy:
             return
         port = self._port
@@ -282,9 +334,75 @@ class ProjectImporterBridge(QObject):
                     client.launch()
                     self._append_log(f"SoundCraft を起動しました (port={port})")
                 plugins = list_instrument_plugins(client)
-                self._instrumentsLoaded.emit(plugins)
+                tracks = list_instrument_tracks(client)
+                self._instrumentsLoaded.emit(plugins, tracks)
             except (SoundCraftError, OSError) as exc:
                 self._append_log(f"音源一覧の取得に失敗しました: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def applyInstrumentToExistingTracks(self) -> None:
+        """選択中の音源・プリセットを開いている全インストゥルメンタルトラックへ適用する。"""
+        if self._busy:
+            return
+        selected_opt = self._instrument_options[self._selected_instrument_index]
+        if selected_opt is None:
+            self._append_log("エラー: 適用する音源またはプリセットを選択してください。")
+            return
+
+        self._busy = True
+        self.busyChanged.emit()
+        port = self._port
+        plugin_id = selected_opt.id if selected_opt.preset_path is None else None
+        preset_path = selected_opt.preset_path
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                apply_instrument_to_existing_tracks(
+                    client,
+                    instrument_plugin_id=plugin_id,
+                    instrument_preset_path=preset_path,
+                    log_cb=self._append_log,
+                )
+            except (ValueError, SoundCraftError, OSError) as exc:
+                self._append_log(f"音源の適用に失敗しました: {exc}")
+            finally:
+                self._taskFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def saveCurrentTrackPreset(self) -> None:
+        """選択中トラックの現在設定（Ivory等の音色ステート含む）をプリセット保存する。"""
+        if self._busy:
+            return
+        if not self._session_track_ids:
+            self._append_log("エラー: 保存元となるインストゥルメンタルトラックがありません。")
+            return
+        preset_name = self._preset_save_name.strip()
+        if not preset_name:
+            self._append_log("エラー: 保存するプリセット名を入力してください。")
+            return
+
+        self._busy = True
+        self.busyChanged.emit()
+        port = self._port
+        track_id = self._session_track_ids[self._selected_save_track_index]
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                saved = save_track_preset(client, track_id, preset_name)
+                self._append_log(f"プリセットを保存しました: {saved}")
+                plugins = list_instrument_plugins(client)
+                tracks = list_instrument_tracks(client)
+                self._instrumentsLoaded.emit(plugins, tracks)
+            except (ValueError, SoundCraftError, OSError) as exc:
+                self._append_log(f"プリセット保存に失敗しました: {exc}")
+            finally:
+                self._taskFinished.emit()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -310,7 +428,8 @@ class ProjectImporterBridge(QObject):
                     client.launch()
                     self._append_log("SoundCraft を起動しました。")
                 plugins = list_instrument_plugins(client)
-                self._instrumentsLoaded.emit(plugins)
+                tracks = list_instrument_tracks(client)
+                self._instrumentsLoaded.emit(plugins, tracks)
             except (SoundCraftError, OSError) as exc:
                 self._append_log(f"SoundCraft の起動/再起動に失敗しました: {exc}")
             finally:
@@ -372,7 +491,12 @@ class ProjectImporterBridge(QObject):
         arrange = self._arrange_midi_path.strip()
         sketch_names = [str(item["editedName"]) for item in self._sketch_track_items]
         arrange_names = [str(item["editedName"]) for item in self._arrange_track_items]
-        plugin_id = self._instrument_ids[self._selected_instrument_index]
+        selected_opt = self._instrument_options[self._selected_instrument_index]
+        plugin_id = selected_opt.id if selected_opt and selected_opt.preset_path is None else None
+        preset_path = selected_opt.preset_path if selected_opt else None
+        self._append_log(
+            f"選択中の音源: {self._instrument_labels[self._selected_instrument_index]}"
+        )
 
         def worker() -> None:
             try:
@@ -385,6 +509,7 @@ class ProjectImporterBridge(QObject):
                         arrange,
                         target_bpm=target_bpm,
                         instrument_plugin_id=plugin_id,
+                        instrument_preset_path=preset_path,
                         audio_track_name=audio_name,
                         sketch_track_names=sketch_names,
                         arrange_track_names=arrange_names,
@@ -404,6 +529,7 @@ class ProjectImporterBridge(QObject):
                         arrange,
                         target_bpm=target_bpm,
                         instrument_plugin_id=plugin_id,
+                        instrument_preset_path=preset_path,
                         audio_track_name=audio_name,
                         sketch_track_names=sketch_names,
                         arrange_track_names=arrange_names,

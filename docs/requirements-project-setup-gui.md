@@ -94,6 +94,17 @@
 - スケッチ MIDI: `work/HS18_06_sketch.mid`
 - アレンジ MIDI: `work/HS18_06_arrange.mid`
 
+### 3.4 運用手順（Ivory VST 使用時の音色設定フロー）
+`../soundcraft/`（`0.21.0`）の VST3 `load_state` 仕様上、外部スクリプトからのプリセット復元時に Ivory 3 の `Piano Model` 選択が外れて `Edited` 状態になる場合があるため、以下の手順でインポートと音色設定を行う：
+
+1. GUI（`uv run python -m scripts.project_importer.app`）を起動し、FLAC・スケッチ MIDI・アレンジ MIDI・トラック名・テンポを設定する。
+2. 「使用音源」から `[VST3] Ivory VST (Synthogy, LLC)`（または `[Preset] ...`）を選択し、「SoundCraft に反映」を実行する。
+3. SoundCraft で **`Cmd + =`**（`Window > Mix`）を押して Mix 画面を開く。
+   - ※ スロットが表示されない場合は、メニュー **`View > Mix Window Views`**（または **`View > Edit Window Views`**）で **`Instruments`** を有効にする。
+4. 各インストゥルメンタルトラック上部の **`Ivory VST`** スロットをクリックし、**「Open Plugin Editor」** を選択する。
+5. 開いた Ivory 3 の画面で `Piano Model`（例：`i3 American Concert D`）や `Designs` のプリセットを選び直す（`Edited` になっている場合はリバート／再選択する）。
+6. 設定完了後、SoundCraft 上で **`Cmd + S`**（`File > Save`）によりプロジェクトを保存する。
+
 ---
 
 ## 4. レベルアップ要件：FLAC テンポ解析とテンポトラック反映
