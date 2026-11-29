@@ -20,15 +20,15 @@
 - [x] （手動作業）GitHub リポジトリ設定で「Allow auto-merge」を有効化し、[`.github/rulesets/main-branch-protection.json`](../.github/rulesets/main-branch-protection.json) をインポートする
 
 ## フェーズ 2：共通 GUI 基盤（`scripts/common/`）の実装
-- [ ] `scripts/common/soundcraft_client.py` を実装する
+- [x] `scripts/common/soundcraft_client.py` を実装する
   - `soundcraft-cli app --port <port>` を呼び出すラッパークラス
   - `session_inspect()`, `execute(command, params)` 等のメソッドと例外処理
-- [ ] `scripts/common/qml_host.py` を実装する
+- [x] `scripts/common/qml_host.py` を実装する
   - `QGuiApplication` / `QQmlApplicationEngine` 起動、コンテキストオブジェクト登録、`Main.qml` ロード共通処理
-- [ ] `scripts/common/components/` 配下に汎用 QML コンポーネントを作成する
+- [x] `scripts/common/components/` 配下に汎用 QML コンポーネントを作成する
   - `FilePickerRow.qml`（ラベル + パス入力欄 + 参照ボタン + `FileDialog`）
   - `LogPanel.qml`（実行ログのスクロール表示）
-- [ ] フェーズ 2 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
+- [x] フェーズ 2 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
 
 ## フェーズ 3：SoundCraft コマンド仕様の実機確認と素材インポート GUI 実装
 - [ ] 起動中の SoundCraft（ポート `7801`）に対して以下を実機確認する
