@@ -19,6 +19,7 @@ from scripts.project_importer.logic import (
     list_instrument_tracks,
     save_track_preset,
 )
+from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
 
 
 class ProjectImporterBridge(QObject):
@@ -548,11 +549,16 @@ class ProjectImporterBridge(QObject):
 def main() -> int:
     """GUI アプリケーションを起動する。"""
     bridge = ProjectImporterBridge()
+    tempo_bridge = TempoAnalysisBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        get_flac_callback=lambda: bridge.flacPath,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
         qml_path,
-        context_objects={"bridge": bridge},
+        context_objects={"bridge": bridge, "tempoBridge": tempo_bridge},
         app_name="SoundCraft Project Importer",
     )
 

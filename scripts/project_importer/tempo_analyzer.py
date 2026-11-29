@@ -1,0 +1,271 @@
+"""FLAC 音声からのビート検出・チャタリング抑制・漸減追従テンポ解析モジュール。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import librosa
+import numpy as np
+from scipy.ndimage import median_filter
+
+from scripts.common.soundcraft_client import SoundCraftClient
+
+
+@dataclass(frozen=True)
+class TempoEvent:
+    """タイムライン上のテンポ変更イベント。"""
+
+    time_sec: float
+    bpm: float
+    beat_index: int
+    is_trend: bool = False
+
+
+@dataclass(frozen=True)
+class AudioAnalysisResult:
+    """FLAC 解析結果（波形ピーク・拍位置・テンポイベント）。"""
+
+    duration_sec: float
+    waveform_peaks: list[float]
+    beat_times: list[float]
+    tempo_events: list[TempoEvent]
+    sample_rate: int = 22050
+    hop_length: int = 256
+    onset_env: np.ndarray | None = None
+
+
+def _extract_waveform_peaks(y: np.ndarray, num_bins: int = 2000) -> list[float]:
+    """QML 波形表示用に 0.0〜1.0 に正規化したピーク配列を生成する。"""
+    if len(y) == 0:
+        return []
+    bins = min(num_bins, len(y))
+    splits = np.array_split(np.abs(y), bins)
+    peaks = np.array([float(np.max(chunk)) if len(chunk) > 0 else 0.0 for chunk in splits])
+    max_val = float(np.max(peaks))
+    if max_val > 0:
+        peaks = peaks / max_val
+    return [round(float(v), 4) for v in peaks]
+
+
+def compute_tempo_events(
+    beat_times: list[float],
+    *,
+    change_threshold_bpm: float = 2.0,
+    min_stable_beats: int = 4,
+    smooth_window: int = 5,
+    enable_trend_tracking: bool = True,
+    trend_step_bpm: float = 1.5,
+) -> list[TempoEvent]:
+    """拍位置リストからチャタリングを抑制しつつ漸減区間にも追従するテンポイベント列を算出する。"""
+    sorted_beats = sorted(t for t in beat_times if t >= 0.0)
+    if len(sorted_beats) < 2:
+        return [TempoEvent(time_sec=0.0, bpm=120.0, beat_index=0)]
+
+    ibis = np.diff(np.array(sorted_beats, dtype=np.float64))
+    ibis = np.clip(ibis, 0.15, 3.0)  # 20〜400 BPM の範囲に安全制限
+    raw_bpms = 60.0 / ibis
+
+    win = max(1, smooth_window | 1)  # 奇数に揃える
+    smoothed = median_filter(raw_bpms, size=min(win, len(raw_bpms)), mode="nearest")
+
+    # 最初のテンポイベント（先頭数拍の中央値）
+    head_len = min(max(4, min_stable_beats), len(smoothed))
+    initial_bpm = round(float(np.median(smoothed[:head_len])), 2)
+    events: list[TempoEvent] = [
+        TempoEvent(time_sec=round(sorted_beats[0], 4), bpm=initial_bpm, beat_index=0)
+    ]
+
+    current_bpm = initial_bpm
+    n = len(smoothed)
+    i = 1
+    while i < n:
+        # 1. 加減速トレンド（アウトロのテンポダウン等）の検出
+        if enable_trend_tracking and i + 3 < n:
+            seg = smoothed[i : i + 4]
+            diffs = np.diff(seg)
+            is_rit = bool(np.all(diffs <= -0.25) and (seg[0] - seg[-1]) >= trend_step_bpm)
+            is_accel = bool(np.all(diffs >= 0.25) and (seg[-1] - seg[0]) >= trend_step_bpm)
+            if is_rit or is_accel:
+                cand_bpm = round(float(smoothed[i]), 2)
+                if abs(cand_bpm - current_bpm) >= trend_step_bpm:
+                    events.append(
+                        TempoEvent(
+                            time_sec=round(sorted_beats[i], 4),
+                            bpm=cand_bpm,
+                            beat_index=i,
+                            is_trend=True,
+                        )
+                    )
+                    current_bpm = cand_bpm
+                i += 1
+                continue
+
+        # 2. 定常区間のチャタリング抑制（閾値以上の変化が min_stable_beats 連続した場合のみ変更）
+        if abs(float(smoothed[i]) - current_bpm) >= change_threshold_bpm:
+            end_idx = min(i + min_stable_beats, n)
+            window_vals = smoothed[i:end_idx]
+            if len(window_vals) >= min_stable_beats and bool(
+                np.all(np.abs(window_vals - current_bpm) >= change_threshold_bpm)
+            ):
+                new_bpm = round(float(np.median(window_vals)), 2)
+                if abs(new_bpm - current_bpm) >= change_threshold_bpm:
+                    events.append(
+                        TempoEvent(
+                            time_sec=round(sorted_beats[i], 4),
+                            bpm=new_bpm,
+                            beat_index=i,
+                            is_trend=False,
+                        )
+                    )
+                    current_bpm = new_bpm
+                    i = end_idx
+                    continue
+
+        i += 1
+
+    return events
+
+
+def analyze_flac_tempo(
+    flac_path: str | Path,
+    *,
+    change_threshold_bpm: float = 2.0,
+    min_stable_beats: int = 4,
+    smooth_window: int = 5,
+    enable_trend_tracking: bool = True,
+) -> AudioAnalysisResult:
+    """FLAC ファイルを解析し、波形ピーク・拍位置・テンポイベント列を返す。"""
+    path = Path(flac_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"FLAC ファイルが見つかりません: {path}")
+
+    y, sr = librosa.load(str(path), sr=22050, mono=True)
+    duration_sec = float(len(y) / sr)
+    hop_length = 256
+    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length)
+    _, beats = librosa.beat.beat_track(
+        onset_envelope=onset_env,
+        sr=sr,
+        hop_length=hop_length,
+        tightness=100,
+    )
+    beat_times = [
+        round(float(t), 4) for t in librosa.frames_to_time(beats, sr=sr, hop_length=hop_length)
+    ]
+    waveform_peaks = _extract_waveform_peaks(y)
+    tempo_events = compute_tempo_events(
+        beat_times,
+        change_threshold_bpm=change_threshold_bpm,
+        min_stable_beats=min_stable_beats,
+        smooth_window=smooth_window,
+        enable_trend_tracking=enable_trend_tracking,
+    )
+
+    return AudioAnalysisResult(
+        duration_sec=duration_sec,
+        waveform_peaks=waveform_peaks,
+        beat_times=beat_times,
+        tempo_events=tempo_events,
+        sample_rate=int(sr),
+        hop_length=hop_length,
+        onset_env=onset_env,
+    )
+
+
+def retrack_beats_from_anchor(
+    beat_times: list[float],
+    anchor_index: int,
+    anchor_sec: float,
+    *,
+    duration_sec: float,
+    onset_env: np.ndarray | None,
+    sample_rate: int = 22050,
+    hop_length: int = 256,
+) -> list[float]:
+    """指定拍(anchor_index)を基準点として固定し、それ以降の拍を音響から再検出する。"""
+    if not (0 <= anchor_index < len(beat_times)):
+        return list(beat_times)
+
+    prefix = list(beat_times[:anchor_index])
+    clamped_anchor = round(max(0.0, min(duration_sec, float(anchor_sec))), 4)
+
+    if onset_env is None or len(onset_env) == 0:
+        # オンセット情報がない場合は従来の平行シフトへフォールバック
+        delta = clamped_anchor - beat_times[anchor_index]
+        suffix = [
+            round(max(0.0, min(duration_sec, t + delta)), 4) for t in beat_times[anchor_index:]
+        ]
+        return sorted(prefix + suffix)
+
+    # アンカー直前〜現在のテンポを推定して start_bpm のヒントにする
+    start_bpm = 120.0
+    if anchor_index >= 1:
+        dt = max(0.15, clamped_anchor - beat_times[anchor_index - 1])
+        start_bpm = float(np.clip(60.0 / dt, 40.0, 240.0))
+    elif len(beat_times) >= 2:
+        dt = max(0.15, beat_times[1] - beat_times[0])
+        start_bpm = float(np.clip(60.0 / dt, 40.0, 240.0))
+
+    anchor_frame = int(
+        librosa.time_to_frames(clamped_anchor, sr=sample_rate, hop_length=hop_length)
+    )
+    anchor_frame = max(0, min(anchor_frame, len(onset_env) - 1))
+    sub_env = onset_env[anchor_frame:]
+
+    if len(sub_env) < 16:
+        return sorted([*prefix, clamped_anchor])
+
+    _, sub_beats = librosa.beat.beat_track(
+        onset_envelope=sub_env,
+        sr=sample_rate,
+        hop_length=hop_length,
+        start_bpm=start_bpm,
+        tightness=100,
+        trim=False,
+    )
+    rel_times = librosa.frames_to_time(sub_beats, sr=sample_rate, hop_length=hop_length)
+
+    # アンカー点自体はユーザーの指定位置に固定し、直近の重複拍を除外して後続を結合する
+    min_next_sec = clamped_anchor + (60.0 / max(start_bpm, 40.0)) * 0.45
+    retracked_tail = [
+        round(float(clamped_anchor + rt), 4)
+        for rt in rel_times
+        if (clamped_anchor + float(rt)) >= min_next_sec
+        and (clamped_anchor + float(rt)) <= duration_sec
+    ]
+    return sorted([*prefix, clamped_anchor, *retracked_tail])
+
+
+def apply_tempo_events_to_soundcraft(
+    client: SoundCraftClient,
+    events: list[TempoEvent],
+    *,
+    log_cb: Callable[[str], None] | None = None,
+) -> None:
+    """算出されたテンポイベント列を SoundCraft のテンポトラックへ反映する。"""
+
+    def log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    if not events:
+        raise ValueError("反映するテンポイベントがありません。")
+
+    if client.ensure_connected():
+        log(f"SoundCraft を起動しました (port={client.port})")
+
+    first = events[0]
+    client.execute("event.tempo_constant", {"bpm": float(first.bpm)})
+    log(f"基準テンポを {first.bpm:.2f} BPM に設定しました")
+
+    for ev in events[1:]:
+        client.execute(
+            "event.tempo",
+            {"bpm": float(ev.bpm), "at": {"seconds": float(ev.time_sec)}},
+        )
+        kind = "漸減/加速" if ev.is_trend else "区間変更"
+        log(f"テンポイベント追加 ({kind}): {ev.time_sec:.2f}s → {ev.bpm:.2f} BPM")
+
+    log(f"計 {len(events)} 件のテンポイベントを SoundCraft へ反映しました。")
