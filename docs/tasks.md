@@ -47,14 +47,14 @@
 - [x] フェーズ 3 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
 
 ## フェーズ 4：検証・自動整形・ドキュメント仕上げ
-- [ ] 一括整形・リントを実行し、警告・エラーがゼロであることを確認する
+- [x] 一括整形・リントを実行し、警告・エラーがゼロであることを確認する
   - `uv run ruff format scripts/`
   - `uv run ruff check --fix scripts/`
   - `uv run pyside6-qmlformat -i ...`
   - `uv run pyside6-qmllint ...`
-- [ ] GUI アプリを起動し、`work/HS18_06.flac`、`work/HS18_06_sketch.mid`、`work/HS18_06_arrange.mid` を指定して「反映」を実行する
-- [ ] SoundCraft 側で `session.inspect`（および必要に応じて UI 目視）を行い、音声トラック 1 つ＋スケッチ／アレンジ各 MIDI の独立したインストゥルメンタルトラック群（計 4 トラック等）が正しく作成されていることを確認する
-- [ ] フェーズ 4 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
+- [x] GUI アプリを起動し、`work/HS18_06.flac`、`work/HS18_06_sketch.mid`、`work/HS18_06_arrange.mid` を指定して「反映」を実行する
+- [x] SoundCraft 側で `session.inspect`（および必要に応じて UI 目視）を行い、音声トラック 1 つ＋スケッチ／アレンジ各 MIDI の独立したインストゥルメンタルトラック群（計 4 トラック等）が正しく作成されていることを確認する
+- [x] フェーズ 4 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
 
 ---
 
