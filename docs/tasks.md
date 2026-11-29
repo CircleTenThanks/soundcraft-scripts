@@ -6,18 +6,18 @@
 ---
 
 ## フェーズ 1：プロジェクト基盤・リンタ/フォーマッタ・CI/Dependabot 環境構築
-- [ ] `pyproject.toml` を作成し、`uv` で最新安定版を確認した上で以下を管理対象に追加する
+- [x] `pyproject.toml` を作成し、`uv` で最新安定版を確認した上で以下を管理対象に追加する
   - 依存パッケージ：`PySide6`、`mido`（MIDI テンポ情報読み取り用）（いずれも最新安定版）
   - 開発依存パッケージ：`ruff`（最新安定版）
   - `[tool.ruff]` 設定（line-length、lint ルール、format 設定）
-- [ ] `uv sync` を実行し、`uv.lock` を生成して `.venv` が構築できること・`pyside6-qmlformat` / `pyside6-qmllint` / `ruff` が実行できることを確認する
-- [ ] Python / QML を一括で自動整形・リントするコマンド（例：`scripts/lint.sh`）を作成する
-- [ ] `.github/dependabot.yml` を作成する（`uv` および `github-actions` の定期更新）
-- [ ] `.github/workflows/ci.yml` を作成する（ジョブ名 `lint-and-check` でフォーマット・リントを実行）
-- [ ] `.github/workflows/dependabot-auto-merge.yml` を作成する（Dependabot PR の自動マージ設定）
-- [ ] `.gitignore` を確認し、`.venv/` や `__pycache__/` 等が除外されていることを確認（必要なら追記）する
-- [ ] フェーズ 1 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
-- [ ] （手動作業）GitHub リポジトリ設定で「Allow auto-merge」を有効化し、[`.github/rulesets/main-branch-protection.json`](../.github/rulesets/main-branch-protection.json) をインポートする
+- [x] `uv sync` を実行し、`uv.lock` を生成して `.venv` が構築できること・`pyside6-qmlformat` / `pyside6-qmllint` / `ruff` が実行できることを確認する
+- [x] Python / QML を一括で自動整形・リントするコマンド（例：`scripts/lint.sh`）を作成する
+- [x] `.github/dependabot.yml` を作成する（`uv` および `github-actions` の定期更新）
+- [x] `.github/workflows/ci.yml` を作成する（ジョブ名 `lint-and-check` でフォーマット・リントを実行）
+- [x] `.github/workflows/dependabot-auto-merge.yml` を作成する（Dependabot PR の自動マージ設定）
+- [x] `.gitignore` を確認し、`.venv/` や `__pycache__/` 等が除外されていることを確認（必要なら追記）する
+- [x] フェーズ 1 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
+- [x] （手動作業）GitHub リポジトリ設定で「Allow auto-merge」を有効化し、[`.github/rulesets/main-branch-protection.json`](../.github/rulesets/main-branch-protection.json) をインポートする
 
 ## フェーズ 2：共通 GUI 基盤（`scripts/common/`）の実装
 - [ ] `scripts/common/soundcraft_client.py` を実装する
