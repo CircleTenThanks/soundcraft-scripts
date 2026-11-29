@@ -37,7 +37,7 @@ ColumnLayout {
         TextArea {
             id: logArea
 
-            font.family: "Menlo, Monaco, Consolas, monospace"
+            font.family: Qt.platform.os === "osx" ? "Menlo" : "monospace"
             font.pixelSize: 12
             readOnly: true
             selectByMouse: true

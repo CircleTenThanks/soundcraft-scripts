@@ -24,3 +24,6 @@ Antigravity が `scripts/` 配下にユーザーが操作できる GUI ツール
   - QML 整形：`uv run pyside6-qmlformat -i <qml_file>`
   - QML 静的解析：`uv run pyside6-qmllint <qml_file>`
 - これらの設定（`ruff` のルール等）は `pyproject.toml` に集約し、必要に応じてタスクランナーやスクリプトから一括実行できるようにする。
+
+## 4. 目視確認コマンドの提示
+- GUI を実装・更新し、ユーザーが目視確認できる状態になったら、必ずその画面を起動するためのコマンド（例：`uv run python -m scripts.<tool_name>.app`）をチャットに提示すること。

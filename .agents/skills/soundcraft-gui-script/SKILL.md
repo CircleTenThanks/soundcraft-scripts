@@ -60,3 +60,4 @@ uv run pyside6-qmllint scripts/**/*.qml
 1. SoundCraft が `--control <port>` 付きで起動していることを確認する（`uv run` 実行前に `soundcraft-cli app --port 7801 session.inspect '{"detail":"summary"}'` 等で疎通確認）。
 2. GUI アプリを起動する（例：`uv run python -m scripts.<tool_name>.app`）。
 3. 画面上でパラメータ入力・ボタン押下を行い、SoundCraft 側のタイムラインや `session.inspect` の結果が期待通りに変化していることを確認する。
+4. ユーザーが目視確認できる状態になったら、起動コマンド（`uv run python -m scripts.<tool_name>.app` 等）をチャットに提示する。

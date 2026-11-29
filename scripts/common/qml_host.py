@@ -48,6 +48,7 @@ def run_qml_app(
         root_ctx = engine.rootContext()
         for name, obj in context_objects.items():
             root_ctx.setContextProperty(name, obj)
+        engine.setInitialProperties(dict(context_objects))
 
     resolved_qml = Path(qml_path).resolve()
     engine.load(QUrl.fromLocalFile(str(resolved_qml)))
