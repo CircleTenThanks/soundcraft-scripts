@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -8,12 +9,12 @@ ApplicationWindow {
 
     required property var bridge
 
-    height: 620
-    minimumHeight: 520
-    minimumWidth: 680
+    height: 760
+    minimumHeight: 620
+    minimumWidth: 720
     title: "SoundCraft プロジェクト素材インポーター"
     visible: true
-    width: 760
+    width: 820
 
     ColumnLayout {
         anchors.fill: parent
@@ -46,16 +47,22 @@ ApplicationWindow {
                 Item {
                     Layout.fillWidth: true
                 }
+
+                Button {
+                    enabled: !window.bridge.busy
+                    text: "SoundCraft 起動 / 再起動"
+                    onClicked: window.bridge.restartSoundCraft()
+                }
             }
         }
 
         GroupBox {
             Layout.fillWidth: true
-            title: "素材ファイル指定"
+            title: "素材ファイル・トラック名指定"
 
             ColumnLayout {
                 anchors.fill: parent
-                spacing: 10
+                spacing: 8
 
                 FilePickerRow {
                     id: flacRow
@@ -68,6 +75,32 @@ ApplicationWindow {
                     path: window.bridge.flacPath
                     onPathSelected: function (newPath) {
                         window.bridge.flacPath = newPath;
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: window.bridge.flacPath.length > 0
+
+                    Item {
+                        Layout.preferredWidth: 128
+                    }
+
+                    Label {
+                        color: "#666666"
+                        font.pixelSize: 12
+                        text: "反映トラック名:"
+                    }
+
+                    TextField {
+                        id: audioNameField
+
+                        Layout.fillWidth: true
+                        enabled: !window.bridge.busy
+                        placeholderText: "オーディオトラック名"
+                        selectByMouse: true
+                        text: window.bridge.audioTrackName
+                        onTextEdited: window.bridge.audioTrackName = audioNameField.text
                     }
                 }
 
@@ -94,21 +127,47 @@ ApplicationWindow {
 
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 2
+                        spacing: 4
 
                         Label {
                             Layout.fillWidth: true
                             color: "#666666"
                             font.pixelSize: 12
-                            text: "検出テンポ: " + window.bridge.sketchTempoText
+                            text: "検出テンポ: " + window.bridge.sketchTempoText + "  |  " + window.bridge.sketchTracksText
+                            wrapMode: Text.WordWrap
                         }
 
-                        Label {
-                            Layout.fillWidth: true
-                            color: "#666666"
-                            font.pixelSize: 12
-                            text: "検出トラック: " + window.bridge.sketchTracksText
-                            wrapMode: Text.WordWrap
+                        Repeater {
+                            model: window.bridge.sketchTrackItems
+
+                            delegate: RowLayout {
+                                id: sketchDelegate
+
+                                required property int index
+                                required property var modelData
+
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    Layout.preferredWidth: 180
+                                    color: "#555555"
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 12
+                                    text: sketchDelegate.modelData.originalName + " (" + sketchDelegate.modelData.noteCount + " notes) →"
+                                }
+
+                                TextField {
+                                    id: sketchNameField
+
+                                    Layout.fillWidth: true
+                                    enabled: !window.bridge.busy
+                                    placeholderText: "反映後のトラック名"
+                                    selectByMouse: true
+                                    text: sketchDelegate.modelData.editedName
+                                    onTextEdited: window.bridge.setSketchTrackName(sketchDelegate.index, sketchNameField.text)
+                                }
+                            }
                         }
                     }
                 }
@@ -136,21 +195,47 @@ ApplicationWindow {
 
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 2
+                        spacing: 4
 
                         Label {
                             Layout.fillWidth: true
                             color: "#666666"
                             font.pixelSize: 12
-                            text: "検出テンポ: " + window.bridge.arrangeTempoText
+                            text: "検出テンポ: " + window.bridge.arrangeTempoText + "  |  " + window.bridge.arrangeTracksText
+                            wrapMode: Text.WordWrap
                         }
 
-                        Label {
-                            Layout.fillWidth: true
-                            color: "#666666"
-                            font.pixelSize: 12
-                            text: "検出トラック: " + window.bridge.arrangeTracksText
-                            wrapMode: Text.WordWrap
+                        Repeater {
+                            model: window.bridge.arrangeTrackItems
+
+                            delegate: RowLayout {
+                                id: arrangeDelegate
+
+                                required property int index
+                                required property var modelData
+
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    Layout.preferredWidth: 180
+                                    color: "#555555"
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 12
+                                    text: arrangeDelegate.modelData.originalName + " (" + arrangeDelegate.modelData.noteCount + " notes) →"
+                                }
+
+                                TextField {
+                                    id: arrangeNameField
+
+                                    Layout.fillWidth: true
+                                    enabled: !window.bridge.busy
+                                    placeholderText: "反映後のトラック名"
+                                    selectByMouse: true
+                                    text: arrangeDelegate.modelData.editedName
+                                    onTextEdited: window.bridge.setArrangeTrackName(arrangeDelegate.index, arrangeNameField.text)
+                                }
+                            }
                         }
                     }
                 }
@@ -159,41 +244,71 @@ ApplicationWindow {
 
         GroupBox {
             Layout.fillWidth: true
-            title: "SoundCraft 反映テンポ設定"
+            title: "SoundCraft 反映設定（音源・テンポ）"
 
-            RowLayout {
+            ColumnLayout {
                 anchors.fill: parent
                 spacing: 8
 
-                Label {
-                    text: "反映 BPM:"
-                }
-
-                TextField {
-                    id: bpmField
-
-                    Layout.preferredWidth: 110
-                    enabled: !window.bridge.busy
-                    placeholderText: "例: 120.00"
-                    selectByMouse: true
-                    text: window.bridge.targetBpmText
-                    onTextEdited: window.bridge.targetBpmText = bpmField.text
-                }
-
-                Button {
-                    enabled: !window.bridge.busy && window.bridge.sketchTempoBpm > 0
-                    text: "スケッチ MIDI を採用"
-                    onClicked: window.bridge.useSketchTempo()
-                }
-
-                Button {
-                    enabled: !window.bridge.busy && window.bridge.arrangeTempoBpm > 0
-                    text: "アレンジ MIDI を採用"
-                    onClicked: window.bridge.useArrangeTempo()
-                }
-
-                Item {
+                RowLayout {
                     Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        text: "使用音源:"
+                    }
+
+                    ComboBox {
+                        id: instrumentCombo
+
+                        Layout.fillWidth: true
+                        currentIndex: window.bridge.selectedInstrumentIndex
+                        enabled: !window.bridge.busy
+                        model: window.bridge.instrumentLabels
+                        onActivated: window.bridge.selectedInstrumentIndex = instrumentCombo.currentIndex
+                    }
+
+                    Button {
+                        enabled: !window.bridge.busy
+                        text: "音源一覧を更新"
+                        onClicked: window.bridge.refreshInstruments()
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        text: "反映 BPM:"
+                    }
+
+                    TextField {
+                        id: bpmField
+
+                        Layout.preferredWidth: 110
+                        enabled: !window.bridge.busy
+                        placeholderText: "例: 120.00"
+                        selectByMouse: true
+                        text: window.bridge.targetBpmText
+                        onTextEdited: window.bridge.targetBpmText = bpmField.text
+                    }
+
+                    Button {
+                        enabled: !window.bridge.busy && window.bridge.sketchTempoBpm > 0
+                        text: "スケッチ MIDI を採用"
+                        onClicked: window.bridge.useSketchTempo()
+                    }
+
+                    Button {
+                        enabled: !window.bridge.busy && window.bridge.arrangeTempoBpm > 0
+                        text: "アレンジ MIDI を採用"
+                        onClicked: window.bridge.useArrangeTempo()
+                    }
+
+                    Item {
+                        Layout.fillWidth: true
+                    }
                 }
             }
         }

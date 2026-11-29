@@ -4,37 +4,45 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.qml_host import run_qml_app
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.project_importer.logic import (
+    InstrumentPlugin,
     import_project_assets,
     inspect_midi_file,
+    list_instrument_plugins,
 )
 
 
 class ProjectImporterBridge(QObject):
-    """QML 画面と Python 側のインポート・テンポ解析ロジックを仲介するブリッジ。"""
+    """QML 画面と Python 側のインポート・テンポ・音源・トラック名ロジックを仲介するブリッジ。"""
 
     portChanged = Signal()
     flacPathChanged = Signal()
+    audioTrackNameChanged = Signal()
     sketchMidiPathChanged = Signal()
     arrangeMidiPathChanged = Signal()
     sketchTempoChanged = Signal()
     arrangeTempoChanged = Signal()
     targetBpmTextChanged = Signal()
+    instrumentListChanged = Signal()
+    selectedInstrumentIndexChanged = Signal()
     busyChanged = Signal()
     logTextChanged = Signal()
 
     _logAppended = Signal(str)
     _taskFinished = Signal()
+    _instrumentsLoaded = Signal(list)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._port = 7801
         self._flac_path = ""
+        self._audio_track_name = ""
         self._sketch_midi_path = ""
         self._arrange_midi_path = ""
         self._sketch_tempo_text = "未選択"
@@ -43,13 +51,21 @@ class ProjectImporterBridge(QObject):
         self._arrange_tracks_text = "未選択"
         self._sketch_tempo_bpm = 0.0
         self._arrange_tempo_bpm = 0.0
+        self._sketch_track_items: list[dict[str, Any]] = []
+        self._arrange_track_items: list[dict[str, Any]] = []
         self._target_bpm_text = "120.00"
         self._tempo_initialized_from_midi = False
+
+        self._instrument_ids: list[str | None] = [None]
+        self._instrument_labels: list[str] = ["既定 (変更しない)"]
+        self._selected_instrument_index = 0
+
         self._busy = False
         self._log_text = ""
 
         self._logAppended.connect(self._on_log_appended)
         self._taskFinished.connect(self._on_task_finished)
+        self._instrumentsLoaded.connect(self._on_instruments_loaded)
 
     def _append_log(self, message: str) -> None:
         self._logAppended.emit(message)
@@ -63,6 +79,18 @@ class ProjectImporterBridge(QObject):
     def _on_task_finished(self) -> None:
         self._busy = False
         self.busyChanged.emit()
+
+    @Slot(list)
+    def _on_instruments_loaded(self, plugins: list[InstrumentPlugin]) -> None:
+        self._instrument_ids = [None, *[p.id for p in plugins]]
+        self._instrument_labels = [
+            "既定 (変更しない)",
+            *[p.display_label for p in plugins],
+        ]
+        self._selected_instrument_index = 0
+        self.instrumentListChanged.emit()
+        self.selectedInstrumentIndexChanged.emit()
+        self._append_log(f"音源一覧を取得しました（{len(plugins)} 件）。")
 
     @Property(int, notify=portChanged)
     def port(self) -> int:
@@ -83,6 +111,18 @@ class ProjectImporterBridge(QObject):
         if self._flac_path != value:
             self._flac_path = value
             self.flacPathChanged.emit()
+            trimmed = value.strip()
+            self.audioTrackName = Path(trimmed).stem if trimmed else ""
+
+    @Property(str, notify=audioTrackNameChanged)
+    def audioTrackName(self) -> str:
+        return self._audio_track_name
+
+    @audioTrackName.setter
+    def audioTrackName(self, value: str) -> None:
+        if self._audio_track_name != value:
+            self._audio_track_name = value
+            self.audioTrackNameChanged.emit()
 
     @Property(str, notify=sketchMidiPathChanged)
     def sketchMidiPath(self) -> str:
@@ -114,6 +154,10 @@ class ProjectImporterBridge(QObject):
     def sketchTracksText(self) -> str:
         return self._sketch_tracks_text
 
+    @Property("QVariantList", notify=sketchTempoChanged)
+    def sketchTrackItems(self) -> list[dict[str, Any]]:
+        return self._sketch_track_items
+
     @Property(float, notify=sketchTempoChanged)
     def sketchTempoBpm(self) -> float:
         return self._sketch_tempo_bpm
@@ -125,6 +169,10 @@ class ProjectImporterBridge(QObject):
     @Property(str, notify=arrangeTempoChanged)
     def arrangeTracksText(self) -> str:
         return self._arrange_tracks_text
+
+    @Property("QVariantList", notify=arrangeTempoChanged)
+    def arrangeTrackItems(self) -> list[dict[str, Any]]:
+        return self._arrange_track_items
 
     @Property(float, notify=arrangeTempoChanged)
     def arrangeTempoBpm(self) -> float:
@@ -140,6 +188,20 @@ class ProjectImporterBridge(QObject):
             self._target_bpm_text = value
             self.targetBpmTextChanged.emit()
 
+    @Property("QStringList", notify=instrumentListChanged)
+    def instrumentLabels(self) -> list[str]:
+        return self._instrument_labels
+
+    @Property(int, notify=selectedInstrumentIndexChanged)
+    def selectedInstrumentIndex(self) -> int:
+        return self._selected_instrument_index
+
+    @selectedInstrumentIndex.setter
+    def selectedInstrumentIndex(self, value: int) -> None:
+        if 0 <= value < len(self._instrument_ids) and self._selected_instrument_index != value:
+            self._selected_instrument_index = value
+            self.selectedInstrumentIndexChanged.emit()
+
     @Property(bool, notify=busyChanged)
     def busy(self) -> bool:
         return self._busy
@@ -151,6 +213,7 @@ class ProjectImporterBridge(QObject):
     def _inspect_midi_tempo(self, path_str: str, *, role: str) -> None:
         """選択された MIDI からテンポとトラック一覧を読み取り、必要なら初期テンポとして採用する。"""
         trimmed = path_str.strip()
+        track_items: list[dict[str, Any]] = []
         if not trimmed:
             tempo_text, tracks_text, bpm = "未選択", "未選択", 0.0
         else:
@@ -159,6 +222,14 @@ class ProjectImporterBridge(QObject):
                 tempo_text = info.tempo_summary
                 tracks_text = info.tracks_summary
                 bpm = info.initial_bpm or 0.0
+                track_items = [
+                    {
+                        "originalName": t.name,
+                        "noteCount": t.note_count,
+                        "editedName": t.name,
+                    }
+                    for t in info.tracks
+                ]
             except Exception as exc:
                 tempo_text = f"読取エラー: {exc}"
                 tracks_text = "読取エラー"
@@ -168,11 +239,13 @@ class ProjectImporterBridge(QObject):
             self._sketch_tempo_text = tempo_text
             self._sketch_tracks_text = tracks_text
             self._sketch_tempo_bpm = bpm
+            self._sketch_track_items = track_items
             self.sketchTempoChanged.emit()
         else:
             self._arrange_tempo_text = tempo_text
             self._arrange_tracks_text = tracks_text
             self._arrange_tempo_bpm = bpm
+            self._arrange_track_items = track_items
             self.arrangeTempoChanged.emit()
 
         # 最初に有効なテンポを持つ MIDI を選択したタイミングで初期値に設定する
@@ -181,6 +254,69 @@ class ProjectImporterBridge(QObject):
             self.targetBpmText = f"{bpm:.2f}"
             role_label = "スケッチ MIDI" if role == "sketch" else "アレンジ MIDI"
             self._append_log(f"初期テンポとして {role_label} の値 ({bpm:.2f} BPM) を設定しました。")
+
+    @Slot(int, str)
+    def setSketchTrackName(self, index: int, new_name: str) -> None:
+        """スケッチ MIDI 側トラックの反映後名称を更新する。"""
+        if 0 <= index < len(self._sketch_track_items):
+            self._sketch_track_items[index]["editedName"] = new_name
+
+    @Slot(int, str)
+    def setArrangeTrackName(self, index: int, new_name: str) -> None:
+        """アレンジ MIDI 側トラックの反映後名称を更新する。"""
+        if 0 <= index < len(self._arrange_track_items):
+            self._arrange_track_items[index]["editedName"] = new_name
+
+    @Slot()
+    def refreshInstruments(self) -> None:
+        """起動中の SoundCraft から利用可能な音源一覧を非同期取得する。"""
+        if self._busy:
+            return
+        port = self._port
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                if not client.is_connected():
+                    self._append_log("SoundCraft が未起動のため起動します...")
+                    client.launch()
+                    self._append_log(f"SoundCraft を起動しました (port={port})")
+                plugins = list_instrument_plugins(client)
+                self._instrumentsLoaded.emit(plugins)
+            except (SoundCraftError, OSError) as exc:
+                self._append_log(f"音源一覧の取得に失敗しました: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def restartSoundCraft(self) -> None:
+        """SoundCraft を起動または再起動し、音源一覧を再取得する。"""
+        if self._busy:
+            return
+
+        self._busy = True
+        self.busyChanged.emit()
+        port = self._port
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                if client.is_connected():
+                    self._append_log(f"SoundCraft を再起動しています (port={port})...")
+                    client.restart()
+                    self._append_log("SoundCraft を再起動しました。")
+                else:
+                    self._append_log(f"SoundCraft を起動しています (port={port})...")
+                    client.launch()
+                    self._append_log("SoundCraft を起動しました。")
+                plugins = list_instrument_plugins(client)
+                self._instrumentsLoaded.emit(plugins)
+            except (SoundCraftError, OSError) as exc:
+                self._append_log(f"SoundCraft の起動/再起動に失敗しました: {exc}")
+            finally:
+                self._taskFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     @Slot()
     def useSketchTempo(self) -> None:
@@ -204,7 +340,7 @@ class ProjectImporterBridge(QObject):
 
     @Slot()
     def applyToSoundCraft(self) -> None:
-        """入力された素材とテンポをバックグラウンドで SoundCraft へ反映する。"""
+        """入力された素材・トラック名・音源・テンポを SoundCraft へ反映する。"""
         if self._busy:
             return
 
@@ -231,20 +367,48 @@ class ProjectImporterBridge(QObject):
 
         port = self._port
         flac = self._flac_path.strip()
+        audio_name = self._audio_track_name.strip() or None
         sketch = self._sketch_midi_path.strip()
         arrange = self._arrange_midi_path.strip()
+        sketch_names = [str(item["editedName"]) for item in self._sketch_track_items]
+        arrange_names = [str(item["editedName"]) for item in self._arrange_track_items]
+        plugin_id = self._instrument_ids[self._selected_instrument_index]
 
         def worker() -> None:
             try:
                 client = SoundCraftClient(port=port)
-                import_project_assets(
-                    client,
-                    flac,
-                    sketch,
-                    arrange,
-                    target_bpm=target_bpm,
-                    log_cb=self._append_log,
-                )
+                try:
+                    import_project_assets(
+                        client,
+                        flac,
+                        sketch,
+                        arrange,
+                        target_bpm=target_bpm,
+                        instrument_plugin_id=plugin_id,
+                        audio_track_name=audio_name,
+                        sketch_track_names=sketch_names,
+                        arrange_track_names=arrange_names,
+                        log_cb=self._append_log,
+                    )
+                except SoundCraftError as exc:
+                    if client.is_connected():
+                        raise
+                    self._append_log(
+                        f"接続エラーが発生したため SoundCraft を再起動して再試行します: {exc}"
+                    )
+                    client.restart()
+                    import_project_assets(
+                        client,
+                        flac,
+                        sketch,
+                        arrange,
+                        target_bpm=target_bpm,
+                        instrument_plugin_id=plugin_id,
+                        audio_track_name=audio_name,
+                        sketch_track_names=sketch_names,
+                        arrange_track_names=arrange_names,
+                        log_cb=self._append_log,
+                    )
             except (FileNotFoundError, SoundCraftError, OSError) as exc:
                 self._append_log(f"エラー: {exc}")
             except Exception as exc:
@@ -258,6 +422,7 @@ class ProjectImporterBridge(QObject):
 def main() -> int:
     """GUI アプリケーションを起動する。"""
     bridge = ProjectImporterBridge()
+    bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
         qml_path,

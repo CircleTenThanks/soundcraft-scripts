@@ -58,6 +58,33 @@
 
 ---
 
+## フェーズ 4.5（GUI 拡張）：音源選択・トラック名編集機能の実装
+- [x] SoundCraft 側のコマンド仕様を実機確認する
+  - `engine.plugins` / `engine.vst3_plugins` / `engine.clap_plugins` からのインストゥルメント音源一覧取得
+  - `mix.instrument` による外部プラグイン（例：`Ivory VST`）の割り当て挙動
+  - `track.rename` によるトラック名変更の挙動
+- [x] `scripts/project_importer/logic.py` を拡張する
+  - 利用可能な音源一覧取得ロジックの実装
+  - インポート後のインストゥルメンタルトラックに対する音源設定（`mix.instrument`）およびトラック名変更（`track.rename`）の実装
+- [x] `scripts/project_importer/app.py` および `Main.qml` を拡張する
+  - 音源一覧の取得・更新ボタンと音源選択用ドロップダウン（`ComboBox` 等）の追加
+  - 検出した各 MIDI トラック（および必要に応じて FLAC トラック）の反映後トラック名を編集できる入力 UI の追加
+- [x] `./scripts/lint.sh --check` の通過および実機（`work/` 素材＋ `Ivory VST` 指定・トラック名変更）での動作確認を行う
+- [x] フェーズ 4.5 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
+
+---
+
+## フェーズ 4.6（GUI 拡張）：外部音源プリセット／ステート保存・自動適用
+- [ ] SoundCraft の `track.save_preset` / `track.load_preset` および `mix.insert_state` の実機挙動（`Ivory VST` の音色選択状態が保存・復元できるか）を検証する
+- [ ] 保存済みプリセット管理機能（例：`presets/` 配下への保存・一覧読み込み）を `scripts/project_importer/logic.py` に実装する
+- [ ] GUI（`app.py` / `Main.qml`）に以下を追加する
+  - 起動中の SoundCraft トラックから現在の音源ステートをプリセットとして保存する UI（プリセット名入力＋保存ボタン）
+  - 「使用音源」ドロップダウンに保存済みプリセットを表示し、反映時に音色込みで自動適用する機能
+- [ ] `./scripts/lint.sh --check` の通過および `Ivory VST` で実際に音色がロード・発音されることの実機確認を行う
+- [ ] フェーズ 4.6 のコミットメッセージ案をユーザーに提示する（`AGENTS.md` のコミット規約に従う）
+
+---
+
 ## フェーズ 5（レベルアップ）：FLAC テンポ解析とテンポトラック反映
 - [ ] 音声テンポ解析ライブラリの選定と `pyproject.toml` への追加（例：`librosa`, `soundfile`, `numpy` 等の最新安定版を確認して追加）
 - [ ] テンポ検出アルゴリズムの検討・PoC 検証（`work/HS18_06.flac` 等を使用）
