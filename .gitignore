@@ -1,0 +1,15 @@
+# 一時作業ファイル・書き出し音声
+work/
+*.wav
+*.aiff
+*.flac
+*.scraft
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+.DS_Store
