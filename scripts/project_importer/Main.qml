@@ -156,7 +156,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     color: "#666666"
                                     font.pixelSize: 12
-                                    text: "検出テンポ: " + window.bridge.sketchTempoText + "  |  " + window.bridge.sketchTracksText
+                                    text: window.bridge.sketchTracksText
                                     wrapMode: Text.WordWrap
                                 }
 
@@ -224,7 +224,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     color: "#666666"
                                     font.pixelSize: 12
-                                    text: "検出テンポ: " + window.bridge.arrangeTempoText + "  |  " + window.bridge.arrangeTracksText
+                                    text: window.bridge.arrangeTracksText
                                     wrapMode: Text.WordWrap
                                 }
 
@@ -267,7 +267,7 @@ ApplicationWindow {
 
                 GroupBox {
                     Layout.fillWidth: true
-                    title: "SoundCraft 反映設定（音源・テンポ）"
+                    title: "SoundCraft 反映設定（音源）"
 
                     ColumnLayout {
                         anchors.fill: parent
@@ -360,42 +360,6 @@ ApplicationWindow {
                                 enabled: !window.bridge.busy
                                 text: "プリセット保存"
                                 onClicked: window.bridge.saveCurrentTrackPreset()
-                            }
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            Label {
-                                text: "反映 BPM:"
-                            }
-
-                            TextField {
-                                id: bpmField
-
-                                Layout.preferredWidth: 110
-                                enabled: !window.bridge.busy
-                                placeholderText: "例: 120.00"
-                                selectByMouse: true
-                                text: window.bridge.targetBpmText
-                                onTextEdited: window.bridge.targetBpmText = bpmField.text
-                            }
-
-                            Button {
-                                enabled: !window.bridge.busy && window.bridge.sketchTempoBpm > 0
-                                text: "スケッチ MIDI を採用"
-                                onClicked: window.bridge.useSketchTempo()
-                            }
-
-                            Button {
-                                enabled: !window.bridge.busy && window.bridge.arrangeTempoBpm > 0
-                                text: "アレンジ MIDI を採用"
-                                onClicked: window.bridge.useArrangeTempo()
-                            }
-
-                            Item {
-                                Layout.fillWidth: true
                             }
                         }
                     }

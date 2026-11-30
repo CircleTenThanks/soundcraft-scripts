@@ -30,9 +30,8 @@ class ProjectImporterBridge(QObject):
     audioTrackNameChanged = Signal()
     sketchMidiPathChanged = Signal()
     arrangeMidiPathChanged = Signal()
-    sketchTempoChanged = Signal()
-    arrangeTempoChanged = Signal()
-    targetBpmTextChanged = Signal()
+    sketchTracksChanged = Signal()
+    arrangeTracksChanged = Signal()
     instrumentListChanged = Signal()
     selectedInstrumentIndexChanged = Signal()
     sessionTracksChanged = Signal()
@@ -52,16 +51,10 @@ class ProjectImporterBridge(QObject):
         self._audio_track_name = ""
         self._sketch_midi_path = ""
         self._arrange_midi_path = ""
-        self._sketch_tempo_text = "未選択"
-        self._arrange_tempo_text = "未選択"
         self._sketch_tracks_text = "未選択"
         self._arrange_tracks_text = "未選択"
-        self._sketch_tempo_bpm = 0.0
-        self._arrange_tempo_bpm = 0.0
         self._sketch_track_items: list[dict[str, Any]] = []
         self._arrange_track_items: list[dict[str, Any]] = []
-        self._target_bpm_text = "120.00"
-        self._tempo_initialized_from_midi = False
 
         self._instrument_options: list[InstrumentPlugin | None] = [None]
         self._instrument_labels: list[str] = ["既定 (変更しない)"]
@@ -159,7 +152,7 @@ class ProjectImporterBridge(QObject):
         if self._sketch_midi_path != value:
             self._sketch_midi_path = value
             self.sketchMidiPathChanged.emit()
-            self._inspect_midi_tempo(value, role="sketch")
+            self._inspect_midi(value, role="sketch")
 
     @Property(str, notify=arrangeMidiPathChanged)
     def arrangeMidiPath(self) -> str:
@@ -170,49 +163,23 @@ class ProjectImporterBridge(QObject):
         if self._arrange_midi_path != value:
             self._arrange_midi_path = value
             self.arrangeMidiPathChanged.emit()
-            self._inspect_midi_tempo(value, role="arrange")
+            self._inspect_midi(value, role="arrange")
 
-    @Property(str, notify=sketchTempoChanged)
-    def sketchTempoText(self) -> str:
-        return self._sketch_tempo_text
-
-    @Property(str, notify=sketchTempoChanged)
+    @Property(str, notify=sketchTracksChanged)
     def sketchTracksText(self) -> str:
         return self._sketch_tracks_text
 
-    @Property("QVariantList", notify=sketchTempoChanged)
+    @Property("QVariantList", notify=sketchTracksChanged)
     def sketchTrackItems(self) -> list[dict[str, Any]]:
         return self._sketch_track_items
 
-    @Property(float, notify=sketchTempoChanged)
-    def sketchTempoBpm(self) -> float:
-        return self._sketch_tempo_bpm
-
-    @Property(str, notify=arrangeTempoChanged)
-    def arrangeTempoText(self) -> str:
-        return self._arrange_tempo_text
-
-    @Property(str, notify=arrangeTempoChanged)
+    @Property(str, notify=arrangeTracksChanged)
     def arrangeTracksText(self) -> str:
         return self._arrange_tracks_text
 
-    @Property("QVariantList", notify=arrangeTempoChanged)
+    @Property("QVariantList", notify=arrangeTracksChanged)
     def arrangeTrackItems(self) -> list[dict[str, Any]]:
         return self._arrange_track_items
-
-    @Property(float, notify=arrangeTempoChanged)
-    def arrangeTempoBpm(self) -> float:
-        return self._arrange_tempo_bpm
-
-    @Property(str, notify=targetBpmTextChanged)
-    def targetBpmText(self) -> str:
-        return self._target_bpm_text
-
-    @targetBpmText.setter
-    def targetBpmText(self, value: str) -> None:
-        if self._target_bpm_text != value:
-            self._target_bpm_text = value
-            self.targetBpmTextChanged.emit()
 
     @Property("QStringList", notify=instrumentListChanged)
     def instrumentLabels(self) -> list[str]:
@@ -263,18 +230,16 @@ class ProjectImporterBridge(QObject):
     def logText(self) -> str:
         return self._log_text
 
-    def _inspect_midi_tempo(self, path_str: str, *, role: str) -> None:
-        """選択された MIDI からテンポとトラック一覧を読み取り、必要なら初期テンポとして採用する。"""
+    def _inspect_midi(self, path_str: str, *, role: str) -> None:
+        """選択された MIDI からトラック一覧を読み取る。"""
         trimmed = path_str.strip()
         track_items: list[dict[str, Any]] = []
         if not trimmed:
-            tempo_text, tracks_text, bpm = "未選択", "未選択", 0.0
+            tracks_text = "未選択"
         else:
             try:
                 info = inspect_midi_file(trimmed)
-                tempo_text = info.tempo_summary
                 tracks_text = info.tracks_summary
-                bpm = info.initial_bpm or 0.0
                 track_items = [
                     {
                         "originalName": t.name,
@@ -284,29 +249,16 @@ class ProjectImporterBridge(QObject):
                     for t in info.tracks
                 ]
             except Exception as exc:
-                tempo_text = f"読取エラー: {exc}"
-                tracks_text = "読取エラー"
-                bpm = 0.0
+                tracks_text = f"読取エラー: {exc}"
 
         if role == "sketch":
-            self._sketch_tempo_text = tempo_text
             self._sketch_tracks_text = tracks_text
-            self._sketch_tempo_bpm = bpm
             self._sketch_track_items = track_items
-            self.sketchTempoChanged.emit()
+            self.sketchTracksChanged.emit()
         else:
-            self._arrange_tempo_text = tempo_text
             self._arrange_tracks_text = tracks_text
-            self._arrange_tempo_bpm = bpm
             self._arrange_track_items = track_items
-            self.arrangeTempoChanged.emit()
-
-        # 最初に有効なテンポを持つ MIDI を選択したタイミングで初期値に設定する
-        if bpm > 0 and not self._tempo_initialized_from_midi:
-            self._tempo_initialized_from_midi = True
-            self.targetBpmText = f"{bpm:.2f}"
-            role_label = "スケッチ MIDI" if role == "sketch" else "アレンジ MIDI"
-            self._append_log(f"初期テンポとして {role_label} の値 ({bpm:.2f} BPM) を設定しました。")
+            self.arrangeTracksChanged.emit()
 
     @Slot(int, str)
     def setSketchTrackName(self, index: int, new_name: str) -> None:
@@ -439,20 +391,6 @@ class ProjectImporterBridge(QObject):
         threading.Thread(target=worker, daemon=True).start()
 
     @Slot()
-    def useSketchTempo(self) -> None:
-        """スケッチ MIDI のテンポを反映用テンポへコピーする。"""
-        if self._sketch_tempo_bpm > 0:
-            self._tempo_initialized_from_midi = True
-            self.targetBpmText = f"{self._sketch_tempo_bpm:.2f}"
-
-    @Slot()
-    def useArrangeTempo(self) -> None:
-        """アレンジ MIDI のテンポを反映用テンポへコピーする。"""
-        if self._arrange_tempo_bpm > 0:
-            self._tempo_initialized_from_midi = True
-            self.targetBpmText = f"{self._arrange_tempo_bpm:.2f}"
-
-    @Slot()
     def clearLog(self) -> None:
         """ログ表示をクリアする。"""
         self._log_text = ""
@@ -470,17 +408,6 @@ class ProjectImporterBridge(QObject):
         if not self._sketch_midi_path.strip() or not self._arrange_midi_path.strip():
             self._append_log("エラー: スケッチ MIDI とアレンジ MIDI の両方を指定してください。")
             return
-
-        target_bpm: float | None = None
-        bpm_raw = self._target_bpm_text.strip()
-        if bpm_raw:
-            try:
-                target_bpm = float(bpm_raw)
-                if target_bpm <= 0:
-                    raise ValueError("0 より大きい数値を指定してください")
-            except ValueError as exc:
-                self._append_log(f"エラー: 反映テンポの値が不正です ({exc})。")
-                return
 
         self._busy = True
         self.busyChanged.emit()
@@ -508,7 +435,6 @@ class ProjectImporterBridge(QObject):
                         flac,
                         sketch,
                         arrange,
-                        target_bpm=target_bpm,
                         instrument_plugin_id=plugin_id,
                         instrument_preset_path=preset_path,
                         audio_track_name=audio_name,
@@ -528,7 +454,6 @@ class ProjectImporterBridge(QObject):
                         flac,
                         sketch,
                         arrange,
-                        target_bpm=target_bpm,
                         instrument_plugin_id=plugin_id,
                         instrument_preset_path=preset_path,
                         audio_track_name=audio_name,

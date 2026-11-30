@@ -11,6 +11,12 @@ ColumnLayout {
 
     spacing: 8
 
+    Shortcut {
+        enabled: root.visible && root.tempoBridge.durationSec > 0 && !(root.Window.activeFocusItem instanceof TextEdit) && !(root.Window.activeFocusItem instanceof TextInput)
+        sequence: "Space"
+        onActivated: root.tempoBridge.togglePlayback()
+    }
+
     function formatTime(sec) {
         const m = Math.floor(sec / 60);
         const s = (sec % 60).toFixed(1).padStart(4, "0");
@@ -172,7 +178,7 @@ ColumnLayout {
 
             Button {
                 enabled: root.tempoBridge.durationSec > 0
-                text: root.tempoBridge.playing ? "停止" : "再生"
+                text: root.tempoBridge.playing ? "停止 (Space)" : "再生 (Space)"
                 onClicked: root.tempoBridge.togglePlayback()
             }
 
