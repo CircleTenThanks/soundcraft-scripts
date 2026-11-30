@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -345,34 +346,76 @@ def apply_tempo_markers_to_soundcraft(
 
     ordered = sorted(markers, key=lambda m: m.bar_index)
     first = ordered[0]
+    first_time_sec = max(0.0, float(first.time_sec))
+    bar_sec = float(beats_per_bar) * (60.0 / max(10.0, float(first.bpm)))
+    shift_sec = 0.0
+    target_bar_num = 1
+
+    if first_time_sec > 0.005:
+        bars_needed = max(1, math.ceil(first_time_sec / bar_sec - 1e-6))
+        target_bar_num = bars_needed + 1
+        shift_sec = max(0.0, bars_needed * bar_sec - first_time_sec)
+
     client.execute("event.tempo_constant", {"bpm": float(first.bpm)})
+    client.execute(
+        "event.meter",
+        {"numerator": int(numerator), "denominator": int(denominator), "at": 0},
+    )
     log(f"基準テンポを {first.bpm:.2f} BPM ({numerator}/{denominator}) に設定しました")
 
+    # 先頭 1 拍目が 0 秒より後ろにある場合は、冒頭をカットせず次の小節(例: 2小節目)1拍目に合わせる
+    if first_time_sec > 0.005:
+        session = client.session_inspect("summary")
+        sr = int(session.get("sample_rate", 48000))
+        target_start_sample = round(shift_sec * sr)
+        for tr in session.get("tracks", []):
+            if tr.get("kind") != "audio":
+                continue
+            tid = int(tr["id"])
+            clips = tr.get("clips", [])
+            if len(clips) == 1 and int(clips[0].get("offset", 0)) == 0:
+                clip_id = int(clips[0]["id"])
+                client.execute(
+                    "edit.move_clips",
+                    {"clips": [clip_id], "to": target_start_sample},
+                )
+                client.execute(
+                    "edit.select",
+                    {"clips": [], "tracks": [], "start": 0, "end": 0},
+                )
+                log(
+                    f"オーディオトラック {tid} の冒頭をカットせず +{shift_sec:.3f}s 移動し、"
+                    f"先頭 1 拍目 ({first_time_sec:.3f}s) を "
+                    f"{target_bar_num} 小節目 1 拍目に合わせました"
+                )
+
     for idx, marker in enumerate(ordered):
+        shifted_sec = max(0.0, float(marker.time_sec) + shift_sec)
         if idx > 0:
             client.execute(
                 "event.tempo",
-                {"bpm": float(marker.bpm), "at": {"seconds": float(marker.time_sec)}},
+                {"bpm": float(marker.bpm), "at": {"seconds": shifted_sec}},
             )
             log(
-                f"テンポ変更: 小節 {marker.bar_index + 1} "
-                f"({marker.time_sec:.2f}s) → {marker.bpm:.2f} BPM"
+                f"テンポ変更: 小節 {marker.bar_index + target_bar_num} "
+                f"({shifted_sec:.2f}s) → {marker.bpm:.2f} BPM"
             )
 
         if marker.gradual_transition and idx + 1 < len(ordered):
             next_m = ordered[idx + 1]
+            next_shifted_sec = max(shifted_sec, float(next_m.time_sec) + shift_sec)
             client.execute(
                 "event.tempo_linear",
                 {
-                    "start": {"seconds": float(marker.time_sec)},
-                    "end": {"seconds": float(next_m.time_sec)},
+                    "start": {"seconds": shifted_sec},
+                    "end": {"seconds": next_shifted_sec},
                     "start_bpm": float(marker.bpm),
                     "end_bpm": float(next_m.bpm),
                 },
             )
             log(
-                f"加減速設定: {marker.time_sec:.2f}s ({marker.bpm:.2f} BPM) → "
-                f"{next_m.time_sec:.2f}s ({next_m.bpm:.2f} BPM)"
+                f"加減速設定: {shifted_sec:.2f}s ({marker.bpm:.2f} BPM) → "
+                f"{next_shifted_sec:.2f}s ({next_m.bpm:.2f} BPM)"
             )
 
     log(f"計 {len(ordered)} 個のテンポマーカーを SoundCraft へ反映しました。")

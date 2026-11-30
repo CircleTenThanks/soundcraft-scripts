@@ -1,0 +1,328 @@
+"""1拍ごとのトラック同期タブ用の QObject ブリッジ。"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+from PySide6.QtCore import Property, QObject, Signal, Slot
+
+from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.project_importer.track_sync import (
+    SyncPlan,
+    analyze_track_sync,
+    apply_sync_plan,
+    prepare_sync_audio_paths,
+    scale_tracks_midi_notes,
+)
+
+
+class TrackSyncBridge(QObject):
+    """基準トラック・複数対象トラック選択・2倍スケーリング・類似度解析・同期反映ブリッジ。"""
+
+    tracksChanged = Signal()
+    selectionChanged = Signal()
+    paramsChanged = Signal()
+    reportChanged = Signal()
+    busyChanged = Signal()
+
+    _tracksLoaded = Signal(list)
+    _analysisDone = Signal(object)
+    _taskFinished = Signal()
+
+    def __init__(
+        self,
+        log_callback: Any,
+        get_port_callback: Any,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._log_cb = log_callback
+        self._get_port = get_port_callback
+
+        self._tracks: list[dict[str, Any]] = []
+        self._track_labels: list[str] = ["(トラック未取得)"]
+        self._ref_track_index = 0
+        self._target_track_items: list[dict[str, Any]] = []
+        self._scale_mode_index = 0  # 0: 1.0x, 1: 2.0x, 2: 0.5x
+        self._search_beats = 16.0
+        self._similarity_threshold = 0.55
+        self._refine_beat_grid = True
+        self._report_text = (
+            "「トラック一覧を更新」後、基準トラックと"
+            "調整対象トラック(複数可)を選んで解析を実行してください。"
+        )
+        self._plan: SyncPlan | None = None
+        self._busy = False
+
+        self._tracksLoaded.connect(self._on_tracks_loaded)
+        self._analysisDone.connect(self._on_analysis_done)
+        self._taskFinished.connect(self._on_task_finished)
+
+    @Slot(list)
+    def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
+        self._tracks = tracks
+        if tracks:
+            self._track_labels = [f"{t['name']} ({t['kind']}, id:{t['id']})" for t in tracks]
+            audio_idx = next((i for i, t in enumerate(tracks) if t.get("kind") == "audio"), 0)
+            self._ref_track_index = audio_idx
+            self._target_track_items = [
+                {
+                    "id": int(t["id"]),
+                    "name": str(t["name"]),
+                    "kind": str(t["kind"]),
+                    "checked": (i != audio_idx and str(t.get("kind")) in {"instrument", "midi"}),
+                }
+                for i, t in enumerate(tracks)
+            ]
+        else:
+            self._track_labels = ["(トラックなし)"]
+            self._ref_track_index = 0
+            self._target_track_items = []
+
+        self.tracksChanged.emit()
+        self.selectionChanged.emit()
+        self._log_cb(f"同期タブ用トラック一覧を取得しました（{len(tracks)} 件）。")
+
+    @Slot(object)
+    def _on_analysis_done(self, plan: SyncPlan | None) -> None:
+        self._busy = False
+        self.busyChanged.emit()
+        if plan is None:
+            return
+        self._plan = plan
+        self._report_text = plan.summary_text
+        self.reportChanged.emit()
+        self._log_cb("トラック同期の解析 (Dry-Run) が完了しました。")
+
+    @Slot()
+    def _on_task_finished(self) -> None:
+        self._busy = False
+        self.busyChanged.emit()
+
+    @Property("QStringList", notify=tracksChanged)
+    def trackLabels(self) -> list[str]:
+        return self._track_labels
+
+    @Property(int, notify=selectionChanged)
+    def refTrackIndex(self) -> int:
+        return self._ref_track_index
+
+    @refTrackIndex.setter
+    def refTrackIndex(self, value: int) -> None:
+        if 0 <= value < len(self._track_labels) and self._ref_track_index != value:
+            self._ref_track_index = value
+            self.selectionChanged.emit()
+
+    @Property("QVariantList", notify=tracksChanged)
+    def targetTrackItems(self) -> list[dict[str, Any]]:
+        return self._target_track_items
+
+    @Property(int, notify=paramsChanged)
+    def scaleModeIndex(self) -> int:
+        return self._scale_mode_index
+
+    @scaleModeIndex.setter
+    def scaleModeIndex(self, value: int) -> None:
+        if value in {0, 1, 2} and self._scale_mode_index != value:
+            self._scale_mode_index = value
+            self.paramsChanged.emit()
+
+    @Property(float, notify=paramsChanged)
+    def searchBeats(self) -> float:
+        return self._search_beats
+
+    @searchBeats.setter
+    def searchBeats(self, value: float) -> None:
+        val = max(1.0, min(16.0, float(value)))
+        if self._search_beats != val:
+            self._search_beats = val
+            self.paramsChanged.emit()
+
+    @Property(float, notify=paramsChanged)
+    def similarityThreshold(self) -> float:
+        return self._similarity_threshold
+
+    @similarityThreshold.setter
+    def similarityThreshold(self, value: float) -> None:
+        val = max(0.1, min(0.95, float(value)))
+        if self._similarity_threshold != val:
+            self._similarity_threshold = val
+            self.paramsChanged.emit()
+
+    @Property(str, notify=reportChanged)
+    def reportText(self) -> str:
+        return self._report_text
+
+    @Property(bool, notify=reportChanged)
+    def hasPlan(self) -> bool:
+        return self._plan is not None and len(self._plan.blocks) > 0
+
+    @Property(bool, notify=busyChanged)
+    def busy(self) -> bool:
+        return self._busy
+
+    def _selected_targets(self) -> list[dict[str, Any]]:
+        return [item for item in self._target_track_items if item.get("checked")]
+
+    @Slot(int, bool)
+    def setTargetTrackChecked(self, index: int, checked: bool) -> None:
+        """調整対象トラックのチェック状態を更新する。"""
+        if 0 <= index < len(self._target_track_items):
+            self._target_track_items[index]["checked"] = bool(checked)
+
+    @Slot()
+    def refreshTracks(self) -> None:
+        """SoundCraft から現在のセッションのトラック一覧を取得する。"""
+        if self._busy:
+            return
+        port = int(self._get_port())
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                if not client.is_connected():
+                    self._log_cb("SoundCraft が未起動のため起動します...")
+                    client.launch()
+                session = client.session_inspect("summary")
+                tracks = [
+                    {
+                        "id": int(t["id"]),
+                        "name": str(t.get("name", f"Track {t['id']}")),
+                        "kind": str(t.get("kind", "unknown")),
+                    }
+                    for t in session.get("tracks", [])
+                    if "id" in t
+                ]
+                self._tracksLoaded.emit(tracks)
+            except (SoundCraftError, OSError) as exc:
+                self._log_cb(f"トラック一覧の取得に失敗しました: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def scaleTargetNotes(self) -> None:
+        """選択された調整対象トラック群の全 MIDI ノートを指定倍率へ変換する。"""
+        if self._busy or not self._tracks:
+            return
+        factor = {0: 1.0, 1: 2.0, 2: 0.5}.get(self._scale_mode_index, 1.0)
+        if factor == 1.0:
+            self._log_cb("倍率が「そのまま (1.0x)」のためノート変換をスキップしました。")
+            return
+
+        selected = self._selected_targets()
+        if not selected:
+            self._log_cb("エラー: 調整対象トラックを 1 つ以上選択してください。")
+            return
+
+        target_ids = [int(t["id"]) for t in selected]
+        port = int(self._get_port())
+        self._busy = True
+        self.busyChanged.emit()
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                scale_tracks_midi_notes(client, target_ids, factor=factor, log_cb=self._log_cb)
+            except (ValueError, SoundCraftError, OSError) as exc:
+                self._log_cb(f"ノートスケーリングエラー: {exc}")
+            finally:
+                self._taskFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def analyzeSync(self) -> None:
+        """調整対象トラック群をミックスして 1 拍ごとの類似度計測を実行する。"""
+        if self._busy:
+            return
+        if not self._tracks:
+            self._log_cb("エラー: 先に「トラック一覧を更新」でトラックを取得してください。")
+            return
+
+        ref_tr = self._tracks[self._ref_track_index]
+        ref_id = int(ref_tr["id"])
+        ref_name = str(ref_tr["name"])
+
+        selected = [t for t in self._selected_targets() if int(t["id"]) != ref_id]
+        if not selected:
+            self._log_cb(
+                "エラー: 基準トラックとは異なる調整対象トラックを 1 つ以上チェックしてください。"
+            )
+            return
+
+        target_ids = [int(t["id"]) for t in selected]
+        target_names = [str(t["name"]) for t in selected]
+
+        self._busy = True
+        self.busyChanged.emit()
+        port = int(self._get_port())
+        search_b = self._search_beats
+        sim_thresh = self._similarity_threshold
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                ref_path, tgt_path, session = prepare_sync_audio_paths(
+                    client, ref_id, target_ids, log_cb=self._log_cb
+                )
+                sr = int(session.get("sample_rate", 48000))
+                tempos = session.get("tempo", [])
+                bpm = float(tempos[0]["bpm"]) if tempos else 120.0
+                meters = session.get("meter", [])
+                bpb = int(meters[0].get("numerator", 4)) if meters else 4
+
+                plan = analyze_track_sync(
+                    ref_path,
+                    tgt_path,
+                    ref_track_id=ref_id,
+                    ref_track_name=ref_name,
+                    target_track_ids=target_ids,
+                    target_track_names=target_names,
+                    sample_rate=sr,
+                    bpm=bpm,
+                    beats_per_bar=bpb,
+                    search_beats=search_b,
+                    similarity_threshold=sim_thresh,
+                )
+                self._analysisDone.emit(plan)
+            except Exception as exc:
+                self._log_cb(f"トラック同期解析エラー: {exc}")
+                self._analysisDone.emit(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Property(bool, notify=paramsChanged)
+    def refineBeatGrid(self) -> bool:
+        """同期時に拍からのズレ平均で微調整を行うかどうか。"""
+        return self._refine_beat_grid
+
+    @refineBeatGrid.setter
+    def refineBeatGrid(self, value: bool) -> None:
+        val = bool(value)
+        if self._refine_beat_grid != val:
+            self._refine_beat_grid = val
+            self.paramsChanged.emit()
+
+    @Slot()
+    def applySyncToSoundCraft(self) -> None:
+        """Dry-Run 解析結果を SoundCraft 上の全対象トラックへ反映する。"""
+        if self._busy or self._plan is None:
+            return
+
+        self._busy = True
+        self.busyChanged.emit()
+        port = int(self._get_port())
+        plan = self._plan
+        refine = self._refine_beat_grid
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                apply_sync_plan(client, plan, refine_to_beat=refine, log_cb=self._log_cb)
+            except (ValueError, SoundCraftError, OSError) as exc:
+                self._log_cb(f"同期反映エラー: {exc}")
+            finally:
+                self._taskFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()

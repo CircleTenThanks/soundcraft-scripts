@@ -8,6 +8,7 @@ ApplicationWindow {
     id: window
 
     required property var bridge
+    required property var syncBridge
     required property var tempoBridge
 
     height: 820
@@ -33,6 +34,10 @@ ApplicationWindow {
 
             TabButton {
                 text: "FLAC テンポ解析・拍調整"
+            }
+
+            TabButton {
+                text: "トラック同期"
             }
         }
 
@@ -308,6 +313,43 @@ ApplicationWindow {
 
                         RowLayout {
                             Layout.fillWidth: true
+                            spacing: 12
+
+                            Label {
+                                text: "初期音量 - FLAC (dB):"
+                            }
+
+                            SpinBox {
+                                id: audioVolSpin
+
+                                enabled: !window.bridge.busy
+                                from: -60
+                                to: 12
+                                value: Math.round(window.bridge.audioVolumeDb)
+                                onValueModified: window.bridge.audioVolumeDb = audioVolSpin.value
+                            }
+
+                            Label {
+                                text: "MIDI (dB):"
+                            }
+
+                            SpinBox {
+                                id: midiVolSpin
+
+                                enabled: !window.bridge.busy
+                                from: -60
+                                to: 12
+                                value: Math.round(window.bridge.midiVolumeDb)
+                                onValueModified: window.bridge.midiVolumeDb = midiVolSpin.value
+                            }
+
+                            Item {
+                                Layout.fillWidth: true
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
 
                             Button {
                                 id: togglePresetSaveBtn
@@ -392,6 +434,10 @@ ApplicationWindow {
             TempoAnalysisView {
                 bridge: window.bridge
                 tempoBridge: window.tempoBridge
+            }
+
+            TrackSyncView {
+                syncBridge: window.syncBridge
             }
         }
 

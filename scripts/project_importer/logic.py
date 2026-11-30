@@ -332,6 +332,8 @@ def import_project_assets(
     audio_track_name: str | None = None,
     sketch_track_names: list[str] | None = None,
     arrange_track_names: list[str] | None = None,
+    audio_volume_db: float = -20.0,
+    midi_volume_db: float = 0.0,
     log_cb: Callable[[str], None] | None = None,
 ) -> ImportResult:
     """FLAC とスケッチ/アレンジ 2 つの MIDI を SoundCraft へ反映する。
@@ -371,6 +373,9 @@ def import_project_assets(
         _safe_rename_track(client, audio_tracks[0], audio_track_name, log)
     else:
         log(f"オーディオトラックを作成しました: {audio_tracks}")
+    for tid in audio_tracks:
+        client.execute("mix.volume", {"tracks": [tid], "db": float(audio_volume_db)})
+        log(f"オーディオトラック {tid} の音量を {audio_volume_db:+.1f} dB に設定しました。")
 
     preset_path = Path(instrument_preset_path).resolve() if instrument_preset_path else None
 
@@ -399,6 +404,13 @@ def import_project_assets(
         preset_path,
         log,
     )
+    if abs(float(midi_volume_db)) > 1e-6:
+        for tid in sketch_tracks + arrange_tracks:
+            client.execute("mix.volume", {"tracks": [tid], "db": float(midi_volume_db)})
+        log(
+            f"MIDI トラック {sketch_tracks + arrange_tracks} の音量を "
+            f"{midi_volume_db:+.1f} dB に設定しました。"
+        )
 
     log("SoundCraft への反映が完了しました。")
     return ImportResult(

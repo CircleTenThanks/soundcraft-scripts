@@ -19,6 +19,7 @@ from scripts.project_importer.logic import (
     list_instrument_tracks,
     save_track_preset,
 )
+from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
 
 
@@ -37,6 +38,7 @@ class ProjectImporterBridge(QObject):
     sessionTracksChanged = Signal()
     selectedSaveTrackIndexChanged = Signal()
     presetSaveNameChanged = Signal()
+    volumeChanged = Signal()
     busyChanged = Signal()
     logTextChanged = Signal()
 
@@ -63,6 +65,8 @@ class ProjectImporterBridge(QObject):
         self._session_track_labels: list[str] = ["(インストゥルメンタルトラックなし)"]
         self._selected_save_track_index = 0
         self._preset_save_name = ""
+        self._audio_volume_db = -20.0
+        self._midi_volume_db = 0.0
 
         self._busy = False
         self._log_text = ""
@@ -390,6 +394,30 @@ class ProjectImporterBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @Property(float, notify=volumeChanged)
+    def audioVolumeDb(self) -> float:
+        """FLAC インポート時の初期音量 (dB)。"""
+        return self._audio_volume_db
+
+    @audioVolumeDb.setter
+    def audioVolumeDb(self, value: float) -> None:
+        val = max(-144.0, min(12.0, float(value)))
+        if abs(self._audio_volume_db - val) > 1e-6:
+            self._audio_volume_db = val
+            self.volumeChanged.emit()
+
+    @Property(float, notify=volumeChanged)
+    def midiVolumeDb(self) -> float:
+        """MIDI インポート時の初期音量 (dB)。"""
+        return self._midi_volume_db
+
+    @midiVolumeDb.setter
+    def midiVolumeDb(self, value: float) -> None:
+        val = max(-144.0, min(12.0, float(value)))
+        if abs(self._midi_volume_db - val) > 1e-6:
+            self._midi_volume_db = val
+            self.volumeChanged.emit()
+
     @Slot()
     def clearLog(self) -> None:
         """ログ表示をクリアする。"""
@@ -425,6 +453,8 @@ class ProjectImporterBridge(QObject):
         self._append_log(
             f"選択中の音源: {self._instrument_labels[self._selected_instrument_index]}"
         )
+        audio_vol = float(self._audio_volume_db)
+        midi_vol = float(self._midi_volume_db)
 
         def worker() -> None:
             try:
@@ -440,6 +470,8 @@ class ProjectImporterBridge(QObject):
                         audio_track_name=audio_name,
                         sketch_track_names=sketch_names,
                         arrange_track_names=arrange_names,
+                        audio_volume_db=audio_vol,
+                        midi_volume_db=midi_vol,
                         log_cb=self._append_log,
                     )
                 except SoundCraftError as exc:
@@ -459,6 +491,8 @@ class ProjectImporterBridge(QObject):
                         audio_track_name=audio_name,
                         sketch_track_names=sketch_names,
                         arrange_track_names=arrange_names,
+                        audio_volume_db=audio_vol,
+                        midi_volume_db=midi_vol,
                         log_cb=self._append_log,
                     )
             except (FileNotFoundError, SoundCraftError, OSError) as exc:
@@ -479,11 +513,19 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         get_flac_callback=lambda: bridge.flacPath,
     )
+    sync_bridge = TrackSyncBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
         qml_path,
-        context_objects={"bridge": bridge, "tempoBridge": tempo_bridge},
+        context_objects={
+            "bridge": bridge,
+            "tempoBridge": tempo_bridge,
+            "syncBridge": sync_bridge,
+        },
         app_name="SoundCraft Project Importer",
     )
 

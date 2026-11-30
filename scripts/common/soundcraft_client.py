@@ -44,23 +44,25 @@ class SoundCraftClient:
         self.app_path = Path(app_path or env_app or DEFAULT_APP_PATH)
         self.timeout = timeout
 
-    def _run(self, args: list[str]) -> Any:
+    def _run(self, args: list[str], timeout: float | None = None) -> Any:
         """soundcraft-cli を実行し、標準出力の JSON をパースして返す。"""
         if not self.cli_path.exists():
             raise SoundCraftError(f"soundcraft-cli が見つかりません: {self.cli_path}")
 
+        effective_timeout = self.timeout if timeout is None else timeout
         cmd = [str(self.cli_path), "app", "--port", str(self.port), *args]
         try:
             completed = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=self.timeout,
+                timeout=effective_timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise SoundCraftError(
-                f"soundcraft-cli の実行がタイムアウトしました ({self.timeout}s): {' '.join(args)}"
+                "soundcraft-cli の実行がタイムアウトしました "
+                f"({effective_timeout}s): {' '.join(args)}"
             ) from exc
         except OSError as exc:
             raise SoundCraftError(f"soundcraft-cli の起動に失敗しました: {exc}") from exc
@@ -109,6 +111,8 @@ class SoundCraftClient:
         self,
         command: str,
         params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> Any:
         """engine.execute 経由で任意コマンドを実行する。"""
         payload = json.dumps(
@@ -117,7 +121,7 @@ class SoundCraftClient:
                 "params": params or {},
             }
         )
-        return self._run(["engine.execute", payload])
+        return self._run(["engine.execute", payload], timeout=timeout)
 
     def is_connected(self) -> bool:
         """制御ポートへ接続し SoundCraft が応答するか確認する。"""
