@@ -126,6 +126,8 @@ class AudioClickPreviewPlayer(QObject):
 
     def seek(self, seconds: float) -> None:
         """再生位置を移動する。"""
+        if len(self._music) == 0:
+            return
         target = int(max(0.0, seconds) * self._sample_rate)
         self._cursor = min(target, len(self._music))
         self.positionChanged.emit(self._cursor / float(self._sample_rate))

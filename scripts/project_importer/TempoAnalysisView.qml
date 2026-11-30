@@ -9,7 +9,7 @@ ColumnLayout {
     required property var bridge
     required property var tempoBridge
 
-    spacing: 10
+    spacing: 8
 
     function formatTime(sec) {
         const m = Math.floor(sec / 60);
@@ -19,152 +19,101 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        title: "FLAC テンポ解析パラメータ（チャタリング抑制 & 漸減追従）"
+        title: "FLAC 読み込み & ズーム"
 
-        ColumnLayout {
+        RowLayout {
             anchors.fill: parent
-            spacing: 8
+            spacing: 10
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
-                Button {
-                    enabled: !root.tempoBridge.busy && root.bridge && root.bridge.flacPath.length > 0
-                    highlighted: true
-                    text: root.tempoBridge.busy ? "解析中..." : "FLAC からテンポ解析"
-                    onClicked: root.tempoBridge.analyzeFlac()
-                }
-
-                Label {
-                    Layout.fillWidth: true
-                    color: "#666666"
-                    elide: Text.ElideMiddle
-                    font.pixelSize: 12
-                    text: (root.bridge && root.bridge.flacPath.length > 0) ? ("対象: " + root.bridge.flacPath) : "先に「素材インポート」タブで FLAC を選択してください"
-                }
+            Button {
+                enabled: !root.tempoBridge.busy && root.bridge && root.bridge.flacPath.length > 0
+                highlighted: true
+                text: root.tempoBridge.busy ? "解析中..." : "FLAC からテンポ解析"
+                onClicked: root.tempoBridge.analyzeFlac()
             }
 
-            RowLayout {
+            Label {
                 Layout.fillWidth: true
-                spacing: 12
+                color: "#666666"
+                elide: Text.ElideMiddle
+                font.pixelSize: 12
+                text: (root.bridge && root.bridge.flacPath.length > 0) ? ("対象: " + root.bridge.flacPath) : "先に「素材インポート」タブで FLAC を選択してください"
+            }
 
-                Label {
-                    text: "変化閾値 (BPM):"
-                }
+            Label {
+                font.pixelSize: 12
+                text: "ズーム:"
+            }
 
-                SpinBox {
-                    id: threshSpin
+            Slider {
+                id: zoomSlider
 
-                    from: 1
-                    to: 10
-                    value: Math.round(root.tempoBridge.changeThresholdBpm)
-                    onValueModified: root.tempoBridge.changeThresholdBpm = threshSpin.value
-                }
+                Layout.preferredWidth: 140
+                from: 1.0
+                to: 80.0
+                value: 1.0
+            }
 
-                Label {
-                    text: "最小継続拍:"
-                }
-
-                SpinBox {
-                    id: minBeatsSpin
-
-                    from: 1
-                    to: 16
-                    value: root.tempoBridge.minStableBeats
-                    onValueModified: root.tempoBridge.minStableBeats = minBeatsSpin.value
-                }
-
-                Label {
-                    text: "平滑化窓:"
-                }
-
-                SpinBox {
-                    id: smoothSpin
-
-                    from: 1
-                    to: 15
-                    stepSize: 2
-                    value: root.tempoBridge.smoothWindow
-                    onValueModified: root.tempoBridge.smoothWindow = smoothSpin.value
-                }
-
-                CheckBox {
-                    id: trendCheck
-
-                    checked: root.tempoBridge.enableTrendTracking
-                    text: "漸減/加速を追従"
-                    onToggled: root.tempoBridge.enableTrendTracking = trendCheck.checked
-                }
-
-                Item {
-                    Layout.fillWidth: true
-                }
+            Label {
+                Layout.preferredWidth: 42
+                font.pixelSize: 12
+                text: zoomSlider.value.toFixed(1) + "x"
             }
         }
     }
 
     GroupBox {
+        Layout.fillHeight: true
         Layout.fillWidth: true
-        title: "拍位置タイムライン（手動微調整）"
+        title: "テンポ・拍子・1拍目調整タイムライン"
 
         ColumnLayout {
             anchors.fill: parent
-            spacing: 6
+            spacing: 4
 
-            RowLayout {
+            Label {
                 Layout.fillWidth: true
-                spacing: 8
-
-                Label {
-                    color: "#666666"
-                    font.pixelSize: 11
-                    Layout.fillWidth: true
-                    text: "操作: 拍線をドラッグで移動 / Shift+クリックで追加 / 右クリックで削除 / 空き領域クリックでシーク"
-                }
-
-                Label {
-                    font.pixelSize: 12
-                    text: "ズーム:"
-                }
-
-                Slider {
-                    id: zoomSlider
-
-                    Layout.preferredWidth: 160
-                    from: 1.0
-                    to: 80.0
-                    value: 1.0
-                }
-
-                Label {
-                    Layout.preferredWidth: 42
-                    font.pixelSize: 12
-                    text: zoomSlider.value.toFixed(1) + "x"
-                }
+                color: "#666666"
+                font.pixelSize: 11
+                text: "ルーラー: クリックでシーク / 上下ドラッグでズーム | テンポ(+/-): 四角追加(1拍目スナップ)・削除・左右ドラッグ | 波形: 1拍目のみ移動可"
             }
 
             BeatTimelineView {
                 id: timeline
 
+                Layout.fillHeight: true
                 Layout.fillWidth: true
                 beatTimes: root.tempoBridge.beatTimes
+                beatsPerBar: root.tempoBridge.timeSignatureNumerator
+                canDeleteMarker: root.tempoBridge.canDeleteSelectedMarker
                 durationSec: root.tempoBridge.durationSec
                 playheadSec: root.tempoBridge.playheadSec
+                selectedMarkerIndex: root.tempoBridge.selectedMarkerIndex
+                tempoMarkers: root.tempoBridge.tempoMarkers
+                timeSignatureText: root.tempoBridge.timeSignatureText
                 waveformPeaks: root.tempoBridge.waveformPeaks
                 zoomFactor: zoomSlider.value
-                onBeatAdded: function (sec) {
-                    root.tempoBridge.addBeat(sec);
-                }
-                onBeatMoved: function (index, newSec) {
-                    root.tempoBridge.moveBeat(index, newSec);
-                }
+                onAddMarkerRequested: root.tempoBridge.addMarkerAtPlayhead()
                 onBeatMoveFinished: root.tempoBridge.commitBeatEdits()
-                onBeatRemoved: function (index) {
-                    root.tempoBridge.removeBeat(index);
+                onDownbeatMoved: function (beatIndex, newSec) {
+                    root.tempoBridge.moveDownbeat(beatIndex, newSec);
                 }
+                onMarkerMoveFinished: root.tempoBridge.commitBeatEdits()
+                onMarkerMoved: function (index, newSec) {
+                    root.tempoBridge.moveMarker(index, newSec);
+                }
+                onMarkerSelected: function (index) {
+                    root.tempoBridge.selectMarker(index);
+                }
+                onRemoveMarkerRequested: root.tempoBridge.removeSelectedMarker()
                 onSeekRequested: function (sec) {
                     root.tempoBridge.seekTo(sec);
+                }
+                onTimeSignatureChangeRequested: function (num, den) {
+                    root.tempoBridge.setTimeSignature(num, den);
+                }
+                onZoomChangedRequested: function (newZoom) {
+                    zoomSlider.value = newZoom;
                 }
             }
         }
@@ -172,11 +121,54 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        title: "クリック音付き試聴（個別音量調節）"
+        title: "選択中テンポマーカーの編集（小節 " + root.tempoBridge.selectedMarkerBar + " / " + root.tempoBridge.selectedMarkerTimeText + "）"
 
         RowLayout {
             anchors.fill: parent
-            spacing: 12
+            spacing: 10
+
+            Label {
+                text: "テンポ (BPM):"
+            }
+
+            TextField {
+                id: markerBpmField
+
+                Layout.preferredWidth: 90
+                placeholderText: "120.00"
+                selectByMouse: true
+                text: root.tempoBridge.selectedMarkerBpmText
+                onEditingFinished: root.tempoBridge.setSelectedMarkerBpm(markerBpmField.text)
+            }
+
+            Button {
+                enabled: !root.tempoBridge.busy && root.tempoBridge.durationSec > 0
+                text: "区間テンポを自動検出"
+                onClicked: root.tempoBridge.detectSelectedMarkerTempo()
+            }
+
+            CheckBox {
+                id: gradualCheck
+
+                checked: root.tempoBridge.selectedMarkerGradual
+                enabled: root.tempoBridge.selectedMarkerHasNext
+                text: root.tempoBridge.selectedMarkerHasNext ? ("次の四角へ徐々に変化 (目標: " + root.tempoBridge.selectedMarkerTargetBpmText + " BPM)") : "次の四角へ徐々に変化 (次の四角なし)"
+                onToggled: root.tempoBridge.setSelectedMarkerGradual(gradualCheck.checked)
+            }
+
+            Item {
+                Layout.fillWidth: true
+            }
+        }
+    }
+
+    GroupBox {
+        Layout.fillWidth: true
+        title: "クリック音付き試聴 & SoundCraft 反映"
+
+        RowLayout {
+            anchors.fill: parent
+            spacing: 10
 
             Button {
                 enabled: root.tempoBridge.durationSec > 0
@@ -190,13 +182,13 @@ ColumnLayout {
             }
 
             Label {
-                text: "楽曲音量:"
+                text: "楽曲:"
             }
 
             Slider {
                 id: musicVolSlider
 
-                Layout.preferredWidth: 100
+                Layout.preferredWidth: 85
                 from: 0.0
                 to: 1.0
                 value: root.tempoBridge.musicVolume
@@ -212,13 +204,13 @@ ColumnLayout {
             }
 
             Label {
-                text: "クリック音量:"
+                text: "クリック:"
             }
 
             Slider {
                 id: clickVolSlider
 
-                Layout.preferredWidth: 100
+                Layout.preferredWidth: 85
                 from: 0.0
                 to: 1.0
                 value: root.tempoBridge.clickVolume
@@ -236,36 +228,9 @@ ColumnLayout {
             Item {
                 Layout.fillWidth: true
             }
-        }
-    }
-
-    GroupBox {
-        Layout.fillHeight: true
-        Layout.fillWidth: true
-        title: "検出テンポイベント一覧 & SoundCraft 反映"
-
-        RowLayout {
-            anchors.fill: parent
-            spacing: 12
-
-            ListView {
-                Layout.fillHeight: true
-                Layout.fillWidth: true
-                clip: true
-                model: root.tempoBridge.tempoEventLabels
-
-                delegate: Label {
-                    required property string modelData
-
-                    font.family: Qt.platform.os === "osx" ? "Menlo" : "monospace"
-                    font.pixelSize: 12
-                    padding: 2
-                    text: modelData
-                }
-            }
 
             Button {
-                enabled: !root.tempoBridge.busy && root.tempoBridge.tempoEventLabels.length > 0
+                enabled: !root.tempoBridge.busy && root.tempoBridge.durationSec > 0
                 highlighted: true
                 text: "テンポトラックへ反映"
                 onClicked: root.tempoBridge.applyTempoTrackToSoundCraft()

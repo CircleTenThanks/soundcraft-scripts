@@ -1,4 +1,4 @@
-"""FLAC テンポ解析・拍位置手動調整・クリック試聴用の QObject ブリッジ。"""
+"""FLAC テンポ解析・テンポトラック・拍子トラック・クリック試聴用ブリッジ。"""
 
 from __future__ import annotations
 
@@ -11,23 +11,24 @@ from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.tempo_analyzer import (
     AudioAnalysisResult,
-    TempoEvent,
+    TempoMarker,
     analyze_flac_tempo,
-    apply_tempo_events_to_soundcraft,
-    compute_tempo_events,
-    retrack_beats_from_anchor,
+    apply_tempo_markers_to_soundcraft,
+    detect_segment_average_bpm,
+    rebuild_grid_from_markers,
 )
 
 
 class TempoAnalysisBridge(QObject):
-    """FLAC テンポ解析と拍位置調整 UI を管理するブリッジ。"""
+    """FLAC テンポ解析・テンポトラック・1拍目ベース調整 UI を管理するブリッジ。"""
 
     analysisChanged = Signal()
-    tempoEventsChanged = Signal()
+    markersChanged = Signal()
+    selectedMarkerChanged = Signal()
+    timeSignatureChanged = Signal()
     playbackChanged = Signal()
     volumeChanged = Signal()
     busyChanged = Signal()
-    paramsChanged = Signal()
 
     _analysisDone = Signal(object, str)
     _applyFinished = Signal()
@@ -46,19 +47,19 @@ class TempoAnalysisBridge(QObject):
 
         self._duration_sec = 0.0
         self._waveform_peaks: list[float] = []
+        self._raw_beat_times: list[float] = []
         self._beat_times: list[float] = []
-        self._tempo_events: list[TempoEvent] = []
-        self._tempo_event_labels: list[str] = []
-        self._onset_env: Any = None
-        self._sample_rate = 22050
-        self._hop_length = 256
-        self._last_drag_index = -1
-        self._last_drag_sec = 0.0
 
-        self._change_threshold_bpm = 2.0
-        self._min_stable_beats = 4
-        self._smooth_window = 5
-        self._enable_trend_tracking = True
+        self._ts_numerator = 4
+        self._ts_denominator = 4
+
+        # 初期状態: 一番左に削除不可の四角マーカーを 1 つ設置
+        self._markers: list[TempoMarker] = [
+            TempoMarker(
+                bar_index=0, time_sec=0.0, bpm=120.0, gradual_transition=False, is_locked=True
+            )
+        ]
+        self._selected_marker_index = 0
 
         self._music_volume = 0.75
         self._music_muted = False
@@ -96,56 +97,67 @@ class TempoAnalysisBridge(QObject):
 
         self._duration_sec = result.duration_sec
         self._waveform_peaks = result.waveform_peaks
-        self._beat_times = list(result.beat_times)
-        self._tempo_events = list(result.tempo_events)
-        self._onset_env = result.onset_env
-        self._sample_rate = result.sample_rate
-        self._hop_length = result.hop_length
-        self._last_drag_index = -1
-        self._rebuild_event_labels()
-        self.analysisChanged.emit()
-        self.tempoEventsChanged.emit()
+        self._raw_beat_times = list(result.raw_beat_times or result.beat_times)
+
+        start_sec = self._raw_beat_times[0] if self._raw_beat_times else 0.0
+        avg_bpm = float(
+            detect_segment_average_bpm(self._raw_beat_times, start_sec, self._duration_sec)
+        )
+        self._markers = [
+            TempoMarker(
+                bar_index=0,
+                time_sec=round(start_sec, 4),
+                bpm=avg_bpm,
+                gradual_transition=False,
+                is_locked=True,
+            )
+        ]
+        self._selected_marker_index = 0
+        self._rebuild_grid(update_audio=False)
 
         try:
             self._player.load_audio(flac_path, self._beat_times)
         except Exception as exc:
             self._log_cb(f"試聴用音声の読み込みに失敗しました: {exc}")
 
-        self._log_cb(
-            f"テンポ解析完了: 拍数 {len(self._beat_times)} 件 / "
-            f"テンポイベント {len(self._tempo_events)} 件"
-        )
+        self._log_cb(f"FLAC 解析完了: 基準テンポ {avg_bpm:.0f} BPM / {len(self._beat_times)} 拍")
 
     @Slot()
     def _on_apply_finished(self) -> None:
         self._busy = False
         self.busyChanged.emit()
 
-    def _rebuild_event_labels(self) -> None:
-        labels: list[str] = []
-        for idx, ev in enumerate(self._tempo_events):
-            tag = " [漸減/加速]" if ev.is_trend else ""
-            mins = int(ev.time_sec // 60)
-            secs = ev.time_sec % 60.0
-            labels.append(
-                f"{idx + 1}. {mins:02d}:{secs:05.2f} "
-                f"(Beat {ev.beat_index + 1}) → {ev.bpm:.2f} BPM{tag}"
-            )
-        self._tempo_event_labels = labels
-
-    def _recompute_events(self) -> None:
-        if len(self._beat_times) < 2:
+    def _sync_marker_times(self) -> None:
+        """各マーカーの小節位置を保ったまま、前区間のテンポに応じて時刻を再計算する。"""
+        if not self._markers:
             return
-        self._tempo_events = compute_tempo_events(
-            self._beat_times,
-            change_threshold_bpm=self._change_threshold_bpm,
-            min_stable_beats=self._min_stable_beats,
-            smooth_window=self._smooth_window,
-            enable_trend_tracking=self._enable_trend_tracking,
-        )
-        self._rebuild_event_labels()
-        self.tempoEventsChanged.emit()
+        self._markers.sort(key=lambda m: m.bar_index)
+        for i in range(1, len(self._markers)):
+            prev = self._markers[i - 1]
+            cur = self._markers[i]
+            beats_diff = max(1, (cur.bar_index - prev.bar_index) * self._ts_numerator)
+            if prev.gradual_transition:
+                avg_bpm = max(20.0, (prev.bpm + cur.bpm) * 0.5)
+                span = beats_diff * (60.0 / avg_bpm)
+            else:
+                span = beats_diff * (60.0 / max(20.0, prev.bpm))
+            cur.time_sec = round(prev.time_sec + span, 4)
 
+    def _rebuild_grid(self, *, update_audio: bool = True) -> None:
+        """マーカー列から全拍位置を再構築し、QML とクリック音へ反映する。"""
+        if self._duration_sec > 0:
+            self._beat_times = rebuild_grid_from_markers(
+                self._markers,
+                self._duration_sec,
+                beats_per_bar=self._ts_numerator,
+            )
+        self.markersChanged.emit()
+        self.selectedMarkerChanged.emit()
+        self.analysisChanged.emit()
+        if update_audio:
+            self._player.update_beats(self._beat_times)
+
+    # --- Properties ---
     @Property(float, notify=analysisChanged)
     def durationSec(self) -> float:
         return self._duration_sec
@@ -158,56 +170,79 @@ class TempoAnalysisBridge(QObject):
     def beatTimes(self) -> list[float]:
         return self._beat_times
 
-    @Property("QStringList", notify=tempoEventsChanged)
-    def tempoEventLabels(self) -> list[str]:
-        return self._tempo_event_labels
+    @Property(int, notify=timeSignatureChanged)
+    def timeSignatureNumerator(self) -> int:
+        return self._ts_numerator
 
-    @Property(float, notify=paramsChanged)
-    def changeThresholdBpm(self) -> float:
-        return self._change_threshold_bpm
+    @Property(int, notify=timeSignatureChanged)
+    def timeSignatureDenominator(self) -> int:
+        return self._ts_denominator
 
-    @changeThresholdBpm.setter
-    def changeThresholdBpm(self, value: float) -> None:
-        val = max(0.5, min(20.0, float(value)))
-        if self._change_threshold_bpm != val:
-            self._change_threshold_bpm = val
-            self.paramsChanged.emit()
-            self._recompute_events()
+    @Property(str, notify=timeSignatureChanged)
+    def timeSignatureText(self) -> str:
+        return f"{self._ts_numerator}/{self._ts_denominator}"
 
-    @Property(int, notify=paramsChanged)
-    def minStableBeats(self) -> int:
-        return self._min_stable_beats
+    @Property("QVariantList", notify=markersChanged)
+    def tempoMarkers(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "barIndex": m.bar_index,
+                "timeSec": m.time_sec,
+                "bpm": m.bpm,
+                "gradual": m.gradual_transition,
+                "isLocked": m.is_locked,
+            }
+            for m in self._markers
+        ]
 
-    @minStableBeats.setter
-    def minStableBeats(self, value: int) -> None:
-        val = max(1, min(32, int(value)))
-        if self._min_stable_beats != val:
-            self._min_stable_beats = val
-            self.paramsChanged.emit()
-            self._recompute_events()
+    @Property(int, notify=selectedMarkerChanged)
+    def selectedMarkerIndex(self) -> int:
+        return self._selected_marker_index
 
-    @Property(int, notify=paramsChanged)
-    def smoothWindow(self) -> int:
-        return self._smooth_window
+    @Property(int, notify=selectedMarkerChanged)
+    def selectedMarkerBar(self) -> int:
+        if 0 <= self._selected_marker_index < len(self._markers):
+            return self._markers[self._selected_marker_index].bar_index + 1
+        return 1
 
-    @smoothWindow.setter
-    def smoothWindow(self, value: int) -> None:
-        val = max(1, min(15, int(value)))
-        if self._smooth_window != val:
-            self._smooth_window = val
-            self.paramsChanged.emit()
-            self._recompute_events()
+    @Property(str, notify=selectedMarkerChanged)
+    def selectedMarkerTimeText(self) -> str:
+        if 0 <= self._selected_marker_index < len(self._markers):
+            sec = self._markers[self._selected_marker_index].time_sec
+            return f"{int(sec // 60):02d}:{sec % 60.0:05.2f}"
+        return "00:00.00"
 
-    @Property(bool, notify=paramsChanged)
-    def enableTrendTracking(self) -> bool:
-        return self._enable_trend_tracking
+    @Property(str, notify=selectedMarkerChanged)
+    def selectedMarkerBpmText(self) -> str:
+        if 0 <= self._selected_marker_index < len(self._markers):
+            bpm = self._markers[self._selected_marker_index].bpm
+            return f"{int(bpm)}" if float(bpm).is_integer() else f"{bpm:.2f}"
+        return "120"
 
-    @enableTrendTracking.setter
-    def enableTrendTracking(self, value: bool) -> None:
-        if self._enable_trend_tracking != value:
-            self._enable_trend_tracking = value
-            self.paramsChanged.emit()
-            self._recompute_events()
+    @Property(bool, notify=selectedMarkerChanged)
+    def selectedMarkerGradual(self) -> bool:
+        if 0 <= self._selected_marker_index < len(self._markers):
+            return self._markers[self._selected_marker_index].gradual_transition
+        return False
+
+    @Property(bool, notify=selectedMarkerChanged)
+    def selectedMarkerHasNext(self) -> bool:
+        return 0 <= self._selected_marker_index < len(self._markers) - 1
+
+    @Property(str, notify=selectedMarkerChanged)
+    def selectedMarkerTargetBpmText(self) -> str:
+        nxt = self._selected_marker_index + 1
+        if 0 <= nxt < len(self._markers):
+            bpm = self._markers[nxt].bpm
+            return f"{int(bpm)}" if float(bpm).is_integer() else f"{bpm:.2f}"
+        return "-"
+
+    @Property(bool, notify=selectedMarkerChanged)
+    def canDeleteSelectedMarker(self) -> bool:
+        return (
+            0 < self._selected_marker_index < len(self._markers)
+            and not self._markers[self._selected_marker_index].is_locked
+        )
 
     @Property(float, notify=volumeChanged)
     def musicVolume(self) -> float:
@@ -267,14 +302,28 @@ class TempoAnalysisBridge(QObject):
     def busy(self) -> bool:
         return self._busy
 
+    # --- Slots ---
+    @Slot(int, int)
+    def setTimeSignature(self, numerator: int, denominator: int) -> None:
+        """拍子を変更して拍グリッドを再構築する。"""
+        num = max(1, min(16, int(numerator)))
+        den = int(denominator) if denominator in {2, 4, 8, 16} else 4
+        if self._ts_numerator == num and self._ts_denominator == den:
+            return
+        self._ts_numerator = num
+        self._ts_denominator = den
+        self.timeSignatureChanged.emit()
+        self._sync_marker_times()
+        self._rebuild_grid()
+
     @Slot()
     def analyzeFlac(self) -> None:
-        """FLAC ファイルを解析して拍位置とテンポイベントを算出する。"""
+        """FLAC ファイルを読み込んで波形・初期ビート・基準テンポを解析する。"""
         if self._busy:
             return
         flac_path = str(self._get_flac()).strip()
         if not flac_path:
-            self._log_cb("エラー: 先に「素材インポート」タブまたは FLAC パスを指定してください。")
+            self._log_cb("エラー: 先に「素材インポート」タブで FLAC を選択してください。")
             return
 
         self._player.stop()
@@ -282,20 +331,9 @@ class TempoAnalysisBridge(QObject):
         self.busyChanged.emit()
         self._log_cb(f"FLAC テンポ解析を開始します: {flac_path}")
 
-        thresh = self._change_threshold_bpm
-        min_beats = self._min_stable_beats
-        win = self._smooth_window
-        trend = self._enable_trend_tracking
-
         def worker() -> None:
             try:
-                res = analyze_flac_tempo(
-                    flac_path,
-                    change_threshold_bpm=thresh,
-                    min_stable_beats=min_beats,
-                    smooth_window=win,
-                    enable_trend_tracking=trend,
-                )
+                res = analyze_flac_tempo(flac_path)
                 self._analysisDone.emit(res, flac_path)
             except Exception as exc:
                 self._log_cb(f"テンポ解析エラー: {exc}")
@@ -303,70 +341,199 @@ class TempoAnalysisBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    @Slot(int, float)
-    def moveBeat(self, index: int, new_sec: float) -> None:
-        """指定拍とそれ以降のすべての拍を連動してシフトし、テンポイベントを更新する。"""
-        if not (0 <= index < len(self._beat_times)):
+    @Slot(int)
+    def selectMarker(self, index: int) -> None:
+        """指定した四角マーカーを選択する。"""
+        if 0 <= index < len(self._markers) and self._selected_marker_index != index:
+            self._selected_marker_index = index
+            self.selectedMarkerChanged.emit()
+
+    @Slot()
+    def addMarkerAtPlayhead(self) -> None:
+        """シーク位置に最も近い 1 拍目へ新しい四角マーカーを追加する。"""
+        if not self._beat_times:
+            self._log_cb("エラー: 先に FLAC の読み込み／テンポ解析を行ってください。")
             return
-        old_sec = self._beat_times[index]
-        clamped = max(0.0, min(self._duration_sec, float(new_sec)))
-        delta = clamped - old_sec
+
+        downbeat_indices = list(range(0, len(self._beat_times), self._ts_numerator))
+        if not downbeat_indices:
+            return
+
+        nearest_beat_idx = min(
+            downbeat_indices,
+            key=lambda bi: abs(self._beat_times[bi] - self._playhead_sec),
+        )
+        bar_idx = nearest_beat_idx // self._ts_numerator
+        snap_sec = self._beat_times[nearest_beat_idx]
+
+        # 先頭（bar_idx == 0）または既存小節なら選択のみ行う
+        for idx, m in enumerate(self._markers):
+            if m.bar_index == bar_idx:
+                self._selected_marker_index = idx
+                self.selectedMarkerChanged.emit()
+                return
+
+        # 挿入位置の直前マーカーのテンポまたは区間平均テンポを初期値にする
+        end_sec = self._duration_sec
+        for m in self._markers:
+            if m.bar_index > bar_idx:
+                end_sec = m.time_sec
+                break
+        detected_bpm = float(detect_segment_average_bpm(self._raw_beat_times, snap_sec, end_sec))
+
+        new_marker = TempoMarker(
+            bar_index=bar_idx,
+            time_sec=snap_sec,
+            bpm=detected_bpm,
+            gradual_transition=False,
+            is_locked=False,
+        )
+        self._markers.append(new_marker)
+        self._markers.sort(key=lambda m: m.bar_index)
+        self._selected_marker_index = self._markers.index(new_marker)
+        self._rebuild_grid()
+        self._log_cb(
+            f"小節 {bar_idx + 1} ({snap_sec:.2f}s) に"
+            f"テンポマーカーを追加しました ({detected_bpm:.0f} BPM)"
+        )
+
+    @Slot()
+    def removeSelectedMarker(self) -> None:
+        """選択中の四角マーカーを削除する（先頭マーカーは削除不可）。"""
+        idx = self._selected_marker_index
+        if idx <= 0 or idx >= len(self._markers) or self._markers[idx].is_locked:
+            return
+        removed = self._markers.pop(idx)
+        self._selected_marker_index = max(0, idx - 1)
+        self._sync_marker_times()
+        self._rebuild_grid()
+        self._log_cb(f"小節 {removed.bar_index + 1} のテンポマーカーを削除しました")
+
+    @Slot(int, float)
+    def moveMarker(self, index: int, new_sec: float) -> None:
+        """四角マーカーを左右にドラッグ移動し、前区間のテンポと後続拍を連動更新する。"""
+        if not (0 <= index < len(self._markers)) or self._duration_sec <= 0:
+            return
+
+        if index == 0:
+            clamped = round(max(0.0, min(self._duration_sec - 0.5, float(new_sec))), 4)
+            delta = clamped - self._markers[0].time_sec
+            for m in self._markers:
+                m.time_sec = round(max(0.0, min(self._duration_sec, m.time_sec + delta)), 4)
+            self._rebuild_grid(update_audio=False)
+            return
+
+        prev_m = self._markers[index - 1]
+        cur_m = self._markers[index]
+        beats_diff = max(1, (cur_m.bar_index - prev_m.bar_index) * self._ts_numerator)
+        min_sec = prev_m.time_sec + beats_diff * (60.0 / 300.0)
+        max_sec = min(self._duration_sec, prev_m.time_sec + beats_diff * (60.0 / 20.0))
+        clamped = round(max(min_sec, min(max_sec, float(new_sec))), 4)
+
+        delta = clamped - cur_m.time_sec
         if delta == 0.0:
             return
 
-        for i in range(index, len(self._beat_times)):
-            shifted = max(0.0, min(self._duration_sec, self._beat_times[i] + delta))
-            self._beat_times[i] = round(shifted, 4)
+        span = max(0.05, clamped - prev_m.time_sec)
+        # 前区間のテンポを新しい区間長に連動して更新する
+        prev_m.bpm = round(60.0 * beats_diff / span, 2)
+        cur_m.time_sec = clamped
 
-        self._beat_times.sort()
-        self._last_drag_index = index
-        self._last_drag_sec = round(clamped, 4)
-        self.analysisChanged.emit()
-        self._recompute_events()
+        # 後続のマーカーも同じ delta だけ連動シフトする
+        for j in range(index + 1, len(self._markers)):
+            self._markers[j].time_sec = round(
+                max(0.0, min(self._duration_sec, self._markers[j].time_sec + delta)), 4
+            )
+
+        self._rebuild_grid(update_audio=False)
+
+    @Slot(int, float)
+    def moveDownbeat(self, beat_index: int, new_sec: float) -> None:
+        """波形上の 1 拍目（小節頭）を左右にドラッグし、直前マーカーのテンポを連動更新する。"""
+        if not (0 <= beat_index < len(self._beat_times)) or self._duration_sec <= 0:
+            return
+        if beat_index % self._ts_numerator != 0:
+            return
+
+        bar_idx = beat_index // self._ts_numerator
+        if bar_idx == 0:
+            self.moveMarker(0, new_sec)
+            return
+
+        # この小節と一致するマーカーがあればマーカー移動として処理する
+        for m_idx, m in enumerate(self._markers):
+            if m.bar_index == bar_idx:
+                self.moveMarker(m_idx, new_sec)
+                return
+
+        # 直前のマーカーを探して、その区間のテンポを再計算する
+        owner_idx = 0
+        for m_idx, m in enumerate(self._markers):
+            if m.bar_index < bar_idx:
+                owner_idx = m_idx
+        owner = self._markers[owner_idx]
+        beats_from_owner = max(1, (bar_idx - owner.bar_index) * self._ts_numerator)
+        min_sec = owner.time_sec + beats_from_owner * (60.0 / 300.0)
+        max_sec = min(self._duration_sec, owner.time_sec + beats_from_owner * (60.0 / 20.0))
+        clamped = max(min_sec, min(max_sec, float(new_sec)))
+
+        owner.bpm = round(60.0 * beats_from_owner / (clamped - owner.time_sec), 2)
+        self._sync_marker_times()
+        self._rebuild_grid(update_audio=False)
 
     @Slot()
     def commitBeatEdits(self) -> None:
-        """ドラッグ完了時にアンカー拍以降を再ビート検出し、クリック音を更新する。"""
-        if 0 <= self._last_drag_index < len(self._beat_times) and self._onset_env is not None:
-            idx = self._last_drag_index
-            self._beat_times = retrack_beats_from_anchor(
-                self._beat_times,
-                idx,
-                self._last_drag_sec,
-                duration_sec=self._duration_sec,
-                onset_env=self._onset_env,
-                sample_rate=self._sample_rate,
-                hop_length=self._hop_length,
-            )
-            self._last_drag_index = -1
-            self.analysisChanged.emit()
-            self._recompute_events()
-            self._log_cb(
-                f"拍 {idx + 1} を基準に後続を再ビート検出しました（計 {len(self._beat_times)} 拍）"
-            )
+        """ドラッグ完了時にクリック音トラックを最新の拍位置で再生成する。"""
         self._player.update_beats(self._beat_times)
 
-    @Slot(float)
-    def addBeat(self, sec: float) -> None:
-        """指定時刻に拍を追加する。"""
-        if self._duration_sec <= 0:
+    @Slot(str)
+    def setSelectedMarkerBpm(self, bpm_text: str) -> None:
+        """選択中マーカーのテンポを手動値（小数点対応）で更新する。"""
+        idx = self._selected_marker_index
+        if not (0 <= idx < len(self._markers)):
             return
-        clamped = round(max(0.0, min(self._duration_sec, float(sec))), 4)
-        self._beat_times.append(clamped)
-        self._beat_times.sort()
-        self.analysisChanged.emit()
-        self._recompute_events()
-        self._player.update_beats(self._beat_times)
+        try:
+            val = round(float(bpm_text.strip()), 2)
+        except ValueError:
+            return
+        if not (20.0 <= val <= 300.0):
+            return
+        self._markers[idx].bpm = val
+        self._sync_marker_times()
+        self._rebuild_grid()
 
-    @Slot(int)
-    def removeBeat(self, index: int) -> None:
-        """指定インデックスの拍を削除する。"""
-        if not (0 <= index < len(self._beat_times)) or len(self._beat_times) <= 2:
+    @Slot(bool)
+    def setSelectedMarkerGradual(self, enabled: bool) -> None:
+        """選択中マーカーの加減速（次の四角を目標テンポ）オプションを切り替える。"""
+        idx = self._selected_marker_index
+        if not (0 <= idx < len(self._markers)):
             return
-        self._beat_times.pop(index)
-        self.analysisChanged.emit()
-        self._recompute_events()
-        self._player.update_beats(self._beat_times)
+        self._markers[idx].gradual_transition = bool(enabled)
+        self._sync_marker_times()
+        self._rebuild_grid()
+
+    @Slot()
+    def detectSelectedMarkerTempo(self) -> None:
+        """選択中マーカー〜次のマーカー区間の平均テンポ（外れ値除外・整数）を自動検出する。"""
+        idx = self._selected_marker_index
+        if not (0 <= idx < len(self._markers)):
+            return
+        if not self._raw_beat_times:
+            self._log_cb("エラー: 先に FLAC 解析を実行してください。")
+            return
+
+        start_sec = self._markers[idx].time_sec
+        end_sec = (
+            self._markers[idx + 1].time_sec if idx + 1 < len(self._markers) else self._duration_sec
+        )
+        detected = float(detect_segment_average_bpm(self._raw_beat_times, start_sec, end_sec))
+        self._markers[idx].bpm = detected
+        self._sync_marker_times()
+        self._rebuild_grid()
+        self._log_cb(
+            f"小節 {self._markers[idx].bar_index + 1} の"
+            f"区間平均テンポを {detected:.0f} BPM と検出しました"
+        )
 
     @Slot()
     def togglePlayback(self) -> None:
@@ -379,26 +546,48 @@ class TempoAnalysisBridge(QObject):
     @Slot(float)
     def seekTo(self, sec: float) -> None:
         """試聴再生位置をシークする。"""
-        self._player.seek(sec)
+        self._playhead_sec = max(0.0, min(self._duration_sec, float(sec)))
+        self._player.seek(self._playhead_sec)
+        self.playbackChanged.emit()
 
     @Slot()
     def applyTempoTrackToSoundCraft(self) -> None:
-        """調整済みテンポイベント列を SoundCraft のテンポトラックへ反映する。"""
+        """テンポマーカー列を SoundCraft のテンポトラックへ反映する。"""
         if self._busy:
             return
-        if not self._tempo_events:
-            self._log_cb("エラー: 先に FLAC のテンポ解析を実行してください。")
+        if not self._markers:
+            self._log_cb("エラー: 反映するテンポマーカーがありません。")
             return
 
         self._busy = True
         self.busyChanged.emit()
         port = int(self._get_port())
-        events = list(self._tempo_events)
+        markers_copy = [
+            TempoMarker(
+                bar_index=m.bar_index,
+                time_sec=m.time_sec,
+                bpm=m.bpm,
+                gradual_transition=m.gradual_transition,
+                is_locked=m.is_locked,
+            )
+            for m in self._markers
+        ]
+        dur = self._duration_sec
+        num = self._ts_numerator
+        den = self._ts_denominator
 
         def worker() -> None:
             try:
                 client = SoundCraftClient(port=port)
-                apply_tempo_events_to_soundcraft(client, events, log_cb=self._log_cb)
+                apply_tempo_markers_to_soundcraft(
+                    client,
+                    markers_copy,
+                    dur,
+                    beats_per_bar=num,
+                    numerator=num,
+                    denominator=den,
+                    log_cb=self._log_cb,
+                )
             except (ValueError, SoundCraftError, OSError) as exc:
                 self._log_cb(f"テンポトラック反映エラー: {exc}")
             finally:
