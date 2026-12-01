@@ -47,24 +47,35 @@ Control Protocol / MCP の `execute`（または `engine.execute`）から呼び
 
 | コマンド ID | 説明 | 主なパラメータ |
 |---|---|---|
+| `track.new` | トラックを新規作成 | `{kind?, name?, count?, format?}` |
+| `track.rename` | トラック名を変更 | `{track, name}` |
+| `track.duplicate` | トラック（音源・クリップ・オートメーション含む）を複製 | `{tracks?, playlists?, automation?, inserts?, sends?}` |
+| `track.make_inactive` | トラックのアクティブ／非アクティブ（処理除外）を切り替え | `{tracks?, inactive?: bool}` |
+| `track.save_preset` / `track.load_preset` | トラックの音源・ステートを JSON プリセットへ保存 / 復元 | `{track, path}` / `{tracks?, path}` |
 | `track.elastic` | Elastic Audio アルゴリズムを設定 | `{tracks?, algorithm}` |
+| `mix.instrument` | インストゥルメンタルトラックへ音源プラグインを割り当て | `{track, plugin}` |
 | `mix.volume` / `mix.pan` | トラックの音量（dB）・パンを設定 | `{tracks?, db}` / `{tracks?, pan}` |
 | `mix.mute` / `mix.solo` | ミュート / ソロを切り替え | `{tracks?, value?: bool}` |
 | `mix.insert` / `mix.insert_param` | プラグインの挿入 / パラメータ変更 | `{track?, slot?, plugin, params?}` |
 | `automation.write_range` | 指定範囲にオートメーションを書き込む | `{track?, param, start?, end?, value}` |
 | `automation.clear` | 指定範囲のオートメーションを削除 | `{track?, param?, start?, end?}` |
+| `event.tempo_constant` | セッション全体の基準テンポ（一定）を設定 | `{bpm}` |
+| `event.tempo` / `event.tempo_linear` | 指定位置にテンポ変更 / 区間線形加減速を設定 | `{bpm, at}` / `{start, end, start_bpm, end_bpm}` |
+| `event.meter` | 指定位置に拍子を設定 | `{numerator, denominator, at?}` |
 
 ---
 
-## 4. オフライン処理・MIDI・書き出し（AudioSuite / MIDI / File）
+## 4. オフライン処理・MIDI・ファイル（AudioSuite / MIDI / File / Engine）
 
 | コマンド ID | 説明 | 主なパラメータ |
 |---|---|---|
+| `engine.plugins` / `engine.vst3_plugins` / `engine.clap_plugins` | 利用可能な内蔵・VST3・CLAP プラグイン一覧を取得 | `{}` |
 | `audiosuite.process` | オフラインエフェクトやタイムストレッチを実行 | `{plugin, params?, ...}`（`time_stretch`, `pitch_shift`, `gain`, `normalize` 等） |
 | `midi.new_clip` | MIDI / インストゥルメントトラックに新規クリップ作成 | `{track, start?, end?\|length?}` |
-| `midi.notes` | MIDI クリップ内のノート一覧を取得 | `{clip}` |
+| `midi.notes` | MIDI クリップ内のノート一覧（`notes` 配列：`start`, `length`, `pitch`, `velocity`）を取得 | `{clip}` |
 | `midi.note_add` | ノートを追加（`start_ticks` はクリップ先頭基準） | `{clip, pitch, start_ticks, length_ticks?, velocity?}` |
-| `midi.note_edit` / `midi.note_delete` | ノートの編集 / 削除 | `{clip, index, ...}` / `{clip, indices}` |
+| `midi.note_edit` / `midi.note_delete` | ノートの編集（配列順 `index` 指定） / 削除（`indices` 一括可） | `{clip, index, ...}` / `{clip, indices}` |
 | `midi.notes_move` | 選択ノートを時間（ticks）や音程（semitones）で移動 | `{clip, indices, ticks?, semitones?}` |
+| `file.import_audio` / `file.import_midi` | 音声 / MIDI ファイルを新規トラックとして取り込み | `{path, at?}` |
 | `file.bounce_mix` | ミックス全体を WAV / AIFF / FLAC に書き出し | `{path, format?, start?, end?, ...}` |
 | `file.bounce_stems` | トラックごとにステム WAV を書き出し | `{dir, format?, start?, end?, ...}` |

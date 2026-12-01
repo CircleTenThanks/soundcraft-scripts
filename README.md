@@ -24,4 +24,7 @@ SoundCraft（`../soundcraft/`）を Antigravity や外部スクリプトから�
   - [docs/tasks.md](docs/tasks.md): 実装タスクリスト
 - `prompts/`: Antigravity への実践プロンプト例（[prompts/examples.md](prompts/examples.md)）
 - `scripts/`: 音声解析・同期計算・GUI ツール用の Python / QML スクリプト置き場
+  - プロジェクト素材インポーター起動: `uv run python -m scripts.project_importer.app`
+  - 静的チェック・自動整形: `./scripts/lint.sh`（チェックのみ: `./scripts/lint.sh --check`）
+- `presets/`: 外部音源プリセット JSON の保存先
 - `work/`: 一時書き出し WAV・解析結果・インポート素材用（`.gitignore` 対象）
