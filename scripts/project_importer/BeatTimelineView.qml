@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../common/components"
 
 Item {
     id: root
@@ -181,105 +182,18 @@ Item {
                 width: Math.max(scrollView.width, scrollView.width * root.zoomFactor)
 
                 // 1段目: ルーラー（クリックでシーク、上下ドラッグでズーム）
-                Canvas {
+                TimelineRuler {
                     id: rulerCanvas
 
-                    height: 28
+                    durationSec: root.durationSec
+                    playheadSec: root.playheadSec
                     width: timelineCol.width
-
-                    onPaint: {
-                        const ctx = getContext("2d");
-                        const w = rulerCanvas.width;
-                        const h = rulerCanvas.height;
-                        ctx.clearRect(0, 0, w, h);
-
-                        ctx.fillStyle = "#2b2b32";
-                        ctx.fillRect(0, 0, w, h);
-
-                        ctx.strokeStyle = "#44444e";
-                        ctx.lineWidth = 1;
-                        ctx.beginPath();
-                        ctx.moveTo(0, h - 0.5);
-                        ctx.lineTo(w, h - 0.5);
-                        ctx.stroke();
-
-                        if (root.durationSec > 0) {
-                            const approxTicks = Math.max(4, Math.floor(w / 100));
-                            const rawStep = root.durationSec / approxTicks;
-                            const niceSteps = [1, 2, 5, 10, 15, 30, 60];
-                            let stepSec = 60;
-                            for (let s = 0; s < niceSteps.length; s++) {
-                                if (niceSteps[s] >= rawStep) {
-                                    stepSec = niceSteps[s];
-                                    break;
-                                }
-                            }
-
-                            ctx.fillStyle = "#c8c8d0";
-                            ctx.font = "10px sans-serif";
-                            ctx.strokeStyle = "#5a5a66";
-                            for (let t = 0; t <= root.durationSec; t += stepSec) {
-                                const x = (t / root.durationSec) * w;
-                                ctx.beginPath();
-                                ctx.moveTo(x, h - 8);
-                                ctx.lineTo(x, h);
-                                ctx.stroke();
-
-                                const m = Math.floor(t / 60);
-                                const sec = Math.floor(t % 60).toString().padStart(2, "0");
-                                ctx.fillText(m + ":" + sec, x + 3, 14);
-                            }
-
-                            const px = (root.playheadSec / root.durationSec) * w;
-                            ctx.fillStyle = "#ff4d4f";
-                            ctx.beginPath();
-                            ctx.moveTo(px - 5, 0);
-                            ctx.lineTo(px + 5, 0);
-                            ctx.lineTo(px, 10);
-                            ctx.closePath();
-                            ctx.fill();
-                        }
+                    zoomFactor: root.zoomFactor
+                    onSeekRequested: function (sec) {
+                        root.seekRequested(sec);
                     }
-
-                    MouseArea {
-                        id: rulerMouse
-
-                        property real dragStartY: 0
-                        property real dragStartZoom: 1.0
-                        property bool moved: false
-
-                        acceptedButtons: Qt.LeftButton
-                        anchors.fill: parent
-                        cursorShape: Qt.SizeVerCursor
-                        preventStealing: true
-
-                        onPositionChanged: function (mouse) {
-                            if (!pressed) {
-                                return;
-                            }
-                            const globalY = mapToItem(root, mouse.x, mouse.y).y;
-                            const dy = globalY - rulerMouse.dragStartY;
-                            if (Math.abs(dy) > 3) {
-                                rulerMouse.moved = true;
-                            }
-                            if (rulerMouse.moved) {
-                                const nextZoom = Math.max(1.0, Math.min(80.0, rulerMouse.dragStartZoom * Math.exp(dy * 0.015)));
-                                root.zoomChangedRequested(nextZoom);
-                            }
-                        }
-
-                        onPressed: function (mouse) {
-                            rulerMouse.dragStartY = mapToItem(root, mouse.x, mouse.y).y;
-                            rulerMouse.dragStartZoom = root.zoomFactor;
-                            rulerMouse.moved = false;
-                        }
-
-                        onReleased: function (mouse) {
-                            if (!rulerMouse.moved && root.durationSec > 0) {
-                                const sec = Math.max(0.0, Math.min(root.durationSec, (mouse.x / rulerCanvas.width) * root.durationSec));
-                                root.seekRequested(sec);
-                            }
-                        }
+                    onZoomChangedRequested: function (newZoom) {
+                        root.zoomChangedRequested(newZoom);
                     }
                 }
 

@@ -8,6 +8,7 @@ ApplicationWindow {
     id: window
 
     required property var bridge
+    required property var splitBridge
     required property var syncBridge
     required property var tempoBridge
 
@@ -38,6 +39,10 @@ ApplicationWindow {
 
             TabButton {
                 text: "トラック同期"
+            }
+
+            TabButton {
+                text: "左右手分離"
             }
         }
 
@@ -438,6 +443,10 @@ ApplicationWindow {
 
             TrackSyncView {
                 syncBridge: window.syncBridge
+            }
+
+            HandSplitView {
+                splitBridge: window.splitBridge
             }
         }
 

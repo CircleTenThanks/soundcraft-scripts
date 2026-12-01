@@ -19,6 +19,7 @@ from scripts.project_importer.logic import (
     list_instrument_tracks,
     save_track_preset,
 )
+from scripts.project_importer.split_bridge import HandSplitBridge
 from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
 
@@ -517,6 +518,10 @@ def main() -> int:
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
     )
+    split_bridge = HandSplitBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
@@ -525,6 +530,7 @@ def main() -> int:
             "bridge": bridge,
             "tempoBridge": tempo_bridge,
             "syncBridge": sync_bridge,
+            "splitBridge": split_bridge,
         },
         app_name="SoundCraft Project Importer",
     )
