@@ -91,8 +91,8 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        Layout.preferredHeight: 230
-        title: "コードトラック & 波形（ルーラー上下ドラッグでズーム / コードクリックで和音試聴・候補表示）"
+        Layout.preferredHeight: 256
+        title: "キートラック・コードトラック & 波形（ルーラー上下ドラッグでズーム / コードクリックで和音試聴・候補表示）"
 
         ColumnLayout {
             anchors.fill: parent
@@ -175,7 +175,7 @@ ColumnLayout {
                 Item {
                     id: timelineContent
 
-                    height: trackScroll.availableHeight > 0 ? trackScroll.availableHeight : 152
+                    height: trackScroll.availableHeight > 0 ? trackScroll.availableHeight : 176
                     width: Math.max(trackScroll.availableWidth, trackScroll.availableWidth * zoomSlider.value)
 
                     TimelineRuler {
@@ -197,13 +197,67 @@ ColumnLayout {
                         }
                     }
 
+                    // キートラック（転調・キー切り替わり表示）
+                    Rectangle {
+                        id: keyTrackArea
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: ruler.bottom
+                        color: "#171922"
+                        height: 24
+
+                        Repeater {
+                            model: root.chordBridge.keySegments
+
+                            delegate: Rectangle {
+                                id: keyBlock
+
+                                required property int index
+                                required property var modelData
+
+                                readonly property real dur: Math.max(0.01, root.chordBridge.durationSec)
+
+                                border.color: "#3f51b5"
+                                border.width: 1
+                                color: (keyBlock.index % 2 === 0) ? "rgba(48, 79, 154, 0.55)" : "rgba(0, 121, 107, 0.55)"
+                                height: keyTrackArea.height - 4
+                                radius: 3
+                                width: Math.max(16, ((modelData.endSec - modelData.startSec) / dur) * keyTrackArea.width - 2)
+                                x: (modelData.startSec / dur) * keyTrackArea.width
+                                y: 2
+
+                                Label {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 6
+                                    anchors.rightMargin: 4
+                                    color: "#e8eaf6"
+                                    elide: Text.ElideRight
+                                    font.bold: true
+                                    font.pixelSize: 11
+                                    text: "♪ " + keyBlock.modelData.keyName + " (" + keyBlock.modelData.barLabel + ")"
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        root.forceActiveFocus();
+                                        root.chordBridge.seekTo(keyBlock.modelData.startSec);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // コードブロックトラック
                     Rectangle {
                         id: chordTrackArea
 
                         anchors.left: parent.left
                         anchors.right: parent.right
-                        anchors.top: ruler.bottom
+                        anchors.top: keyTrackArea.bottom
                         color: "#1a1b22"
                         height: 52
 

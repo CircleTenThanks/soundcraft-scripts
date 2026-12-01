@@ -157,8 +157,9 @@ class ChordAnalysisBridge(QObject):
         self.selectionChanged.emit()
         self.playbackChanged.emit()
         self._log_cb(
-            f"コード検出が完了しました: 推定キー={result.key_name}, "
-            f"区間数={len(result.segments)}, BPM={result.bpm:.1f}"
+            f"コード検出が完了しました: 推定キー={result.key_name} "
+            f"(キー区間数={len(result.key_segments)}), "
+            f"コード区間数={len(result.segments)}, BPM={result.bpm:.1f}"
         )
 
     @Property("QStringList", notify=tracksChanged)
@@ -182,6 +183,25 @@ class ChordAnalysisBridge(QObject):
     @Property(str, notify=analysisChanged)
     def keyName(self) -> str:
         return self._result.key_name if self._result else "-"
+
+    @Property("QVariantList", notify=analysisChanged)
+    def keySegments(self) -> list[dict[str, Any]]:
+        if not self._result:
+            return []
+        bpb = max(1, self._result.beats_per_bar)
+        items: list[dict[str, Any]] = []
+        for idx, ks in enumerate(self._result.key_segments):
+            bar_num = (ks.start_beat // bpb) + 1
+            items.append(
+                {
+                    "index": idx,
+                    "startSec": ks.start_sec,
+                    "endSec": ks.end_sec,
+                    "keyName": ks.key_name,
+                    "barLabel": f"{bar_num}小節〜",
+                }
+            )
+        return items
 
     @Property(float, notify=analysisChanged)
     def bpm(self) -> float:

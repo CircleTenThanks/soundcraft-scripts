@@ -518,7 +518,7 @@ def _collect_used_track_colors(
     return used
 
 
-def _pick_distinct_color(used: set[tuple[int, int, int]]) -> tuple[int, int, int]:
+def pick_distinct_color(used: set[tuple[int, int, int]]) -> tuple[int, int, int]:
     """既存使用色と重複しない RGB カラーを選出する。"""
     for rgb in TRACK_COLOR_PALETTE:
         if rgb not in used:
@@ -557,7 +557,7 @@ def assign_unique_track_colors(
     assigned: dict[int, tuple[int, int, int]] = {}
 
     for tid in unique_ids:
-        rgb = _pick_distinct_color(used)
+        rgb = pick_distinct_color(used)
         used.add(rgb)
         try:
             client.execute("track.color", {"tracks": [tid], "color": list(rgb)})
