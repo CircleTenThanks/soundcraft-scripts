@@ -58,6 +58,7 @@ class SyncPlan:
     blocks: list[SyncBlock]
     missing_ranges: list[tuple[int, int]]
     summary_text: str
+    ref_audio_path: str = ""
 
 
 def scale_tracks_midi_notes(
@@ -481,6 +482,7 @@ def prepare_sync_audio_paths(
     if (
         ref_tr.get("kind") == "audio"
         and len(ref_clips) == 1
+        and int(ref_clips[0].get("start", 0)) == 0
         and int(ref_clips[0].get("offset", 0)) == 0
     ):
         src_id = ref_clips[0].get("source")
@@ -523,6 +525,69 @@ def _extract_beat_features(
     return feat, rms[:min_frames]
 
 
+def _segment_similarity(
+    feat_ref: np.ndarray,
+    feat_tgt: np.ndarray,
+    s_f: int,
+    e_f: int,
+    lag: int,
+) -> float:
+    """参照区間 [s_f, e_f) と対象区間 [s_f+lag, e_f+lag) の有効重なり部分の類似度を返す。"""
+    n_tgt = feat_tgt.shape[1]
+    win = e_f - s_f
+    if win <= 0:
+        return -1.0
+    eff_s = max(s_f, -lag)
+    eff_e = min(e_f, n_tgt - lag)
+    eff_win = eff_e - eff_s
+    if eff_win < max(8, int(win * 0.5)):
+        return -1.0
+    vr = feat_ref[:, eff_s:eff_e]
+    vt = feat_tgt[:, eff_s + lag : eff_e + lag]
+    nr = float(np.linalg.norm(vr))
+    nt = float(np.linalg.norm(vt))
+    if nr <= 1e-8 or nt <= 1e-8:
+        return 0.0
+    return float(np.sum(vr * vt) / (nr * nt))
+
+
+def _find_best_lag(
+    feat_ref: np.ndarray,
+    feat_tgt: np.ndarray,
+    s_f: int,
+    e_f: int,
+    lag_min: int,
+    lag_max: int,
+) -> tuple[int, float]:
+    """指定範囲で 4 フレーム粗探索 → 上位近傍 1 フレーム精密探索を行い最良 (lag, corr) を返す。"""
+    if e_f <= s_f:
+        return 0, 0.0
+
+    coarse_scores: list[tuple[float, int]] = []
+    for lag in range(lag_min, lag_max + 1, 4):
+        sc = _segment_similarity(feat_ref, feat_tgt, s_f, e_f, lag)
+        if sc > -0.5:
+            coarse_scores.append((sc, lag))
+
+    if not coarse_scores:
+        return 0, 0.0
+
+    coarse_scores.sort(key=lambda x: x[0], reverse=True)
+    candidates: set[int] = set()
+    for _, center_lag in coarse_scores[:3]:
+        for lag in range(max(lag_min, center_lag - 4), min(lag_max, center_lag + 4) + 1):
+            candidates.add(lag)
+
+    best_lag = coarse_scores[0][1]
+    best_corr = -1.0
+    for lag in sorted(candidates):
+        sc = _segment_similarity(feat_ref, feat_tgt, s_f, e_f, lag)
+        if sc > best_corr:
+            best_corr = sc
+            best_lag = lag
+    return best_lag, best_corr
+
+
 def analyze_track_sync(
     ref_audio_path: str | Path,
     target_audio_path: str | Path,
@@ -534,109 +599,168 @@ def analyze_track_sync(
     sample_rate: int = 48000,
     bpm: float = 120.0,
     beats_per_bar: int = 4,
-    search_beats: float = 4.0,
+    search_beats: float = 16.0,
     similarity_threshold: float = 0.55,
     merge_tolerance_ms: float = 35.0,
     work_dir: Path | None = None,
 ) -> SyncPlan:
-    """1 拍ごとの類似度を計測し、各拍のズレ量と欠落区間・同期ブロックを算出する。"""
+    """階層的アライメント(全体/大区間→小節単位→拍単位)でズレと欠落区間を算出する。"""
     sr = 22050
-    hop_length = 512
+    hop_length = 128
     y_ref, _ = librosa.load(str(ref_audio_path), sr=sr, mono=True)
     y_tgt, _ = librosa.load(str(target_audio_path), sr=sr, mono=True)
 
     feat_ref, rms_ref = _extract_beat_features(y_ref, sr, hop_length)
-    feat_tgt, rms_tgt = _extract_beat_features(y_tgt, sr, hop_length)
+    feat_tgt, _rms_tgt = _extract_beat_features(y_tgt, sr, hop_length)
 
     beat_sec = 60.0 / max(20.0, bpm)
-    frames_per_beat = max(4, round(beat_sec * sr / hop_length))
+    frames_per_beat = max(8, round(beat_sec * sr / hop_length))
+    bar_frames = frames_per_beat * max(1, beats_per_bar)
     search_frames = max(frames_per_beat, round(search_beats * frames_per_beat))
 
     n_ref_frames = feat_ref.shape[1]
-    n_tgt_frames = feat_tgt.shape[1]
     num_beats = n_ref_frames // frames_per_beat
+    num_bars = n_ref_frames // bar_frames
     rms_silence_thresh = float(np.max(rms_ref) * 0.03) if len(rms_ref) > 0 else 0.0
 
-    # DP（動的計画法）による区分的定数オフセット検出
-    offset_step = 2
-    offsets = np.arange(-search_frames, search_frames + 1, offset_step, dtype=np.int32)
-    n_off = len(offsets)
-    scores = np.full((num_beats, n_off), -0.5, dtype=np.float32)
-    is_silent = np.zeros(num_beats, dtype=bool)
+    # Step 1: 冒頭の有音まとまり区間（最大24小節）を切らずにスライドして初期オフセットを決定
+    first_active_bar = 0
+    for bar_idx in range(num_bars):
+        bs = bar_idx * bar_frames
+        be = min(n_ref_frames, bs + bar_frames)
+        if float(np.mean(rms_ref[bs:be])) >= rms_silence_thresh:
+            first_active_bar = bar_idx
+            break
 
-    for b in range(num_beats):
-        f_start = b * frames_per_beat
-        f_end = min(f_start + frames_per_beat, n_ref_frames)
-        win_len = f_end - f_start
-        if win_len < 4 or float(np.mean(rms_ref[f_start:f_end])) < rms_silence_thresh:
-            is_silent[b] = True
+    init_start_f = first_active_bar * bar_frames
+    init_end_f = min(
+        n_ref_frames, max(init_start_f + bar_frames, (first_active_bar + 24) * bar_frames)
+    )
+    cur_lag, _ = _find_best_lag(
+        feat_ref, feat_tgt, init_start_f, init_end_f, -search_frames, search_frames
+    )
+
+    # Step 2: 小節単位で追従し、先の数小節で明確に別オフセットが勝つ境界のみを抽出
+    # (bar_start, bar_end_excl, lag_frames)
+    raw_segments: list[tuple[int, int, int]] = []
+    cur_start_bar = 0
+    lag_diff_thresh = max(4, round(0.08 * sr / hop_length))  # 80ms 以上の変化のみ別区間
+    min_seg_bars = 4
+    bar_idx = first_active_bar + 1
+    while bar_idx < num_bars:
+        if bar_idx - cur_start_bar < min_seg_bars:
+            bar_idx += 1
             continue
 
-        v_ref = feat_ref[:, f_start:f_end].reshape(-1)
-        norm_ref = float(np.linalg.norm(v_ref))
-        if norm_ref <= 1e-8:
-            is_silent[b] = True
-            continue
-        v_ref = v_ref / norm_ref
-
-        for oi, off in enumerate(offsets):
-            pos = int(f_start + off)
-            if pos < 0 or pos + win_len > n_tgt_frames:
-                scores[b, oi] = -1.0
-                continue
-            if float(np.mean(rms_tgt[pos : pos + win_len])) < rms_silence_thresh * 0.5:
-                scores[b, oi] = -0.3
-                continue
-            v_tgt = feat_tgt[:, pos : pos + win_len].reshape(-1)
-            norm_tgt = float(np.linalg.norm(v_tgt))
-            if norm_tgt <= 1e-8:
-                scores[b, oi] = -0.3
-                continue
-            scores[b, oi] = float(np.dot(v_ref, v_tgt) / norm_tgt)
-
-    dp = np.full((num_beats, n_off), -1e9, dtype=np.float64)
-    prev = np.zeros((num_beats, n_off), dtype=np.int32)
-    if num_beats > 0:
-        if is_silent[0]:
-            dp[0, :] = 0.0
-        else:
-            dp[0, :] = scores[0, :]
-
-    # オフセットの急なジャンプにペナルティを課し、局所的な誤マッチによる細切れを防ぐ
-    jump_penalty = 3.5
-    for b in range(1, num_beats):
-        if is_silent[b]:
-            dp[b, :] = dp[b - 1, :]
-            prev[b, :] = np.arange(n_off, dtype=np.int32)
+        win_end_bar = min(num_bars, bar_idx + 4)
+        w_s = bar_idx * bar_frames
+        w_e = win_end_bar * bar_frames
+        if float(np.mean(rms_ref[w_s:w_e])) < rms_silence_thresh:
+            bar_idx += 1
             continue
 
-        best_prev_idx = int(np.argmax(dp[b - 1]))
-        best_prev_val = float(dp[b - 1, best_prev_idx])
-        jump_base = best_prev_val - jump_penalty
-        for oi in range(n_off):
-            stay_val = float(dp[b - 1, oi])
-            if stay_val >= jump_base:
-                dp[b, oi] = stay_val + float(scores[b, oi])
-                prev[b, oi] = oi
-            else:
-                dp[b, oi] = jump_base + float(scores[b, oi])
-                prev[b, oi] = best_prev_idx
+        cur_corr = _segment_similarity(feat_ref, feat_tgt, w_s, w_e, cur_lag)
+        cand_lag, cand_corr = _find_best_lag(
+            feat_ref, feat_tgt, w_s, w_e, -search_frames, search_frames
+        )
+        if abs(cand_lag - cur_lag) > lag_diff_thresh and (cand_corr - cur_corr) >= 0.08:
+            # 次のまとまった区間（最大24小節、まず変化しない範囲）で新オフセットを精密再計算
+            refine_end_bar = min(num_bars, bar_idx + 16)
+            new_lag, _ = _find_best_lag(
+                feat_ref,
+                feat_tgt,
+                w_s,
+                refine_end_bar * bar_frames,
+                cand_lag - 8,
+                cand_lag + 8,
+            )
+            raw_segments.append((cur_start_bar, bar_idx, cur_lag))
+            cur_start_bar = bar_idx
+            cur_lag = new_lag
+            bar_idx += min_seg_bars
+            continue
 
-    path_oi = np.zeros(num_beats, dtype=np.int32)
-    if num_beats > 0:
-        path_oi[-1] = int(np.argmax(dp[-1]))
-        for b in range(num_beats - 2, -1, -1):
-            path_oi[b] = prev[b + 1, path_oi[b + 1]]
+        bar_idx += 1
 
+    if num_bars > 0:
+        raw_segments.append((cur_start_bar, num_bars, cur_lag))
+    elif num_beats > 0:
+        # 1小節未満の極短音声フォールバック
+        only_lag, _ = _find_best_lag(
+            feat_ref, feat_tgt, 0, n_ref_frames, -search_frames, search_frames
+        )
+        raw_segments.append((0, 1, only_lag))
+
+    # Step 3: 拍単位での境界精密化（隣接ブロック間の境界 ±2小節を1拍ずつ評価）
+    beat_lags = np.zeros(num_beats, dtype=np.int32)
+    for b_s, b_e, lag in raw_segments:
+        s_beat = min(num_beats, b_s * beats_per_bar)
+        e_beat = min(num_beats, b_e * beats_per_bar)
+        beat_lags[s_beat:e_beat] = lag
+
+    refined_boundaries: list[int] = [0]
+    for seg_i in range(1, len(raw_segments)):
+        approx_beat = raw_segments[seg_i][0] * beats_per_bar
+        lag_prev = raw_segments[seg_i - 1][2]
+        lag_next = raw_segments[seg_i][2]
+        search_span = min(2 * beats_per_bar, approx_beat)
+        b_lo = max(refined_boundaries[-1] + beats_per_bar, approx_beat - search_span)
+        b_hi = min(num_beats - beats_per_bar, approx_beat + search_span)
+        best_split = approx_beat
+        if b_lo < b_hi:
+            best_gain = -1e9
+            for split_b in range(b_lo, b_hi + 1):
+                gain = 0.0
+                for b in range(b_lo, b_hi + 1):
+                    fs = b * frames_per_beat
+                    fe = min(n_ref_frames, fs + frames_per_beat)
+                    use_lag = lag_prev if b < split_b else lag_next
+                    gain += _segment_similarity(feat_ref, feat_tgt, fs, fe, use_lag)
+                if gain > best_gain:
+                    best_gain = gain
+                    best_split = split_b
+        refined_boundaries.append(best_split)
+    refined_boundaries.append(num_beats)
+
+    # 拍ごとの確定オフセットを反映し、区間全体の精密相互相関で最終微調整
+    final_segments: list[tuple[int, int, int]] = []
+    for seg_i, (_, _, lag) in enumerate(raw_segments):
+        sb = refined_boundaries[seg_i]
+        eb = refined_boundaries[seg_i + 1]
+        if eb <= sb:
+            continue
+        seg_sf = sb * frames_per_beat
+        seg_ef = min(n_ref_frames, eb * frames_per_beat)
+        # 冒頭無音小節をスキップして区間全体で精密再相関 (±100ms)
+        active_sf = max(seg_sf, first_active_bar * bar_frames) if seg_i == 0 else seg_sf
+        fine_span = round(0.10 * sr / hop_length)
+        fine_lag, _ = _find_best_lag(
+            feat_ref,
+            feat_tgt,
+            active_sf,
+            seg_ef,
+            lag - fine_span,
+            lag + fine_span,
+        )
+        beat_lags[sb:eb] = fine_lag
+        final_segments.append((sb, eb - 1, fine_lag))
+
+    # 拍ごとのエントリと欠落区間を生成
     entries: list[BeatSyncEntry] = []
-    raw_statuses: list[str] = []
+    missing_ranges: list[tuple[int, int]] = []
+    cur_missing_start: int | None = None
+
     for b in range(num_beats):
+        fs = b * frames_per_beat
+        fe = min(n_ref_frames, fs + frames_per_beat)
         bar = b // beats_per_bar + 1
         beat_in_bar = b % beats_per_bar + 1
         ref_sec = round(b * beat_sec, 4)
 
-        if is_silent[b]:
-            raw_statuses.append("silence")
+        if fe - fs < 4 or float(np.mean(rms_ref[fs:fe])) < rms_silence_thresh:
+            if cur_missing_start is not None:
+                missing_ranges.append((cur_missing_start, b - 1))
+                cur_missing_start = None
             entries.append(
                 BeatSyncEntry(
                     beat_index=b,
@@ -651,14 +775,20 @@ def analyze_track_sync(
             )
             continue
 
-        oi = int(path_oi[b])
-        off_frames = int(offsets[oi])
-        sim = float(scores[b, oi])
-        off_sec = off_frames * hop_length / sr
+        lag_b = int(beat_lags[b])
+        sim = _segment_similarity(feat_ref, feat_tgt, fs, fe, lag_b)
+        off_sec = lag_b * hop_length / sr
         tgt_sec = round(max(0.0, ref_sec + off_sec), 4)
         offset_ms = round((tgt_sec - ref_sec) * 1000.0, 1)
         status = "missing" if sim < similarity_threshold else "matched"
-        raw_statuses.append(status)
+        if status == "missing":
+            if cur_missing_start is None:
+                cur_missing_start = b
+        else:
+            if cur_missing_start is not None:
+                missing_ranges.append((cur_missing_start, b - 1))
+                cur_missing_start = None
+
         entries.append(
             BeatSyncEntry(
                 beat_index=b,
@@ -672,156 +802,37 @@ def analyze_track_sync(
             )
         )
 
-    # 連続した同オフセット区間を大きなブロックに統合する（単発の欠落ノイズで分断しない）
+    if cur_missing_start is not None:
+        missing_ranges.append((cur_missing_start, num_beats - 1))
+    missing_ranges = [(s_b, e_b) for s_b, e_b in missing_ranges if (e_b - s_b + 1) >= beats_per_bar]
+
+    # Step 4: SyncBlock の構築（第1ブロックは先頭 0 から切らずに全体を移動）
     blocks: list[SyncBlock] = []
-    missing_ranges: list[tuple[int, int]] = []
-    cur_missing_start: int | None = None
-    cur_block: SyncBlock | None = None
+    for seg_i, (sb, eb, lag) in enumerate(final_segments):
+        off_sample = round((lag * hop_length / sr) * sample_rate)
+        if seg_i == 0:
+            # 先頭ブロックはターゲット先頭(0)を切り離さずそのまま移動する
+            if off_sample < 0:
+                tgt_sample = 0
+                ref_sample = -off_sample
+            else:
+                tgt_sample = off_sample
+                ref_sample = 0
+        else:
+            ref_sample = round(sb * beat_sec * sample_rate)
+            tgt_sample = max(0, ref_sample + off_sample)
 
-    for idx, ent in enumerate(entries):
-        is_isolated_missing = (
-            ent.status == "missing"
-            and (idx == 0 or raw_statuses[idx - 1] != "missing")
-            and (idx + 1 >= len(entries) or raw_statuses[idx + 1] != "missing")
-        )
-        if ent.status == "missing" and not is_isolated_missing:
-            if cur_missing_start is None:
-                cur_missing_start = ent.beat_index
-            if cur_block is not None:
-                blocks.append(cur_block)
-                cur_block = None
+        if blocks and tgt_sample <= blocks[-1].target_start_sample:
             continue
-
-        if cur_missing_start is not None:
-            missing_ranges.append((cur_missing_start, ent.beat_index - 1))
-            cur_missing_start = None
-
-        if ent.status == "silence":
-            continue
-
-        oi = int(path_oi[ent.beat_index])
-        off_frames = int(offsets[oi])
-        off_sample = round((off_frames * hop_length / sr) * sample_rate)
-        ref_sample = round(ent.ref_time_sec * sample_rate)
-        tgt_sample = max(0, ref_sample + off_sample)
-        off_ms_exact = (off_sample / sample_rate) * 1000.0
-
-        if cur_block is None:
-            cur_block = SyncBlock(
-                start_beat=ent.beat_index,
-                end_beat=ent.beat_index,
+        blocks.append(
+            SyncBlock(
+                start_beat=sb,
+                end_beat=eb,
                 target_start_sample=tgt_sample,
                 ref_start_sample=ref_sample,
                 offset_samples=off_sample,
             )
-        else:
-            prev_off_ms = (cur_block.offset_samples / sample_rate) * 1000.0
-            if abs(off_ms_exact - prev_off_ms) <= merge_tolerance_ms and (
-                ent.beat_index == cur_block.end_beat + 1 or is_isolated_missing
-            ):
-                cur_block = SyncBlock(
-                    start_beat=cur_block.start_beat,
-                    end_beat=ent.beat_index,
-                    target_start_sample=cur_block.target_start_sample,
-                    ref_start_sample=cur_block.ref_start_sample,
-                    offset_samples=cur_block.offset_samples,
-                )
-            else:
-                blocks.append(cur_block)
-                cur_block = SyncBlock(
-                    start_beat=ent.beat_index,
-                    end_beat=ent.beat_index,
-                    target_start_sample=tgt_sample,
-                    ref_start_sample=ref_sample,
-                    offset_samples=off_sample,
-                )
-
-    if cur_missing_start is not None and entries:
-        missing_ranges.append((cur_missing_start, entries[-1].beat_index))
-    if cur_block is not None:
-        blocks.append(cur_block)
-
-    # 同じオフセットのまま途中で低類似度区間を挟んで分断されたブロック同士を統合する
-    merged_blocks: list[SyncBlock] = []
-    for blk in blocks:
-        if merged_blocks:
-            prev_blk = merged_blocks[-1]
-            prev_ms = (prev_blk.offset_samples / sample_rate) * 1000.0
-            cur_ms = (blk.offset_samples / sample_rate) * 1000.0
-            if abs(cur_ms - prev_ms) <= merge_tolerance_ms:
-                merged_blocks[-1] = SyncBlock(
-                    start_beat=prev_blk.start_beat,
-                    end_beat=blk.end_beat,
-                    target_start_sample=prev_blk.target_start_sample,
-                    ref_start_sample=prev_blk.ref_start_sample,
-                    offset_samples=prev_blk.offset_samples,
-                )
-                continue
-        merged_blocks.append(blk)
-    # 1小節未満の短い孤立ブロックや開始位置が逆転したブロックを除去し、単調増加を保証する
-    filtered_blocks: list[SyncBlock] = []
-    for blk in merged_blocks:
-        beat_len = blk.end_beat - blk.start_beat + 1
-        if len(merged_blocks) > 1 and beat_len < beats_per_bar:
-            continue
-        if filtered_blocks and blk.target_start_sample <= filtered_blocks[-1].target_start_sample:
-            continue
-        filtered_blocks.append(blk)
-    blocks = filtered_blocks if filtered_blocks else merged_blocks
-
-    # 各ブロック全体のオンセット強度同士で精密相互相関(fine_hop=128 ≒ 5.8ms)を行い量子化誤差を解消
-    if blocks:
-        fine_hop = 128
-        fine_onset_ref = librosa.onset.onset_strength(y=y_ref, sr=sr, hop_length=fine_hop)
-        fine_onset_tgt = librosa.onset.onset_strength(y=y_tgt, sr=sr, hop_length=fine_hop)
-        fine_search = round(0.08 * sr / fine_hop)  # ±80ms
-        refined_blocks: list[SyncBlock] = []
-        for blk in blocks:
-            r_s0 = round((blk.ref_start_sample / sample_rate) * sr / fine_hop)
-            blk_len_sec = (blk.end_beat - blk.start_beat + 1) * beat_sec
-            r_len = max(16, round(blk_len_sec * sr / fine_hop))
-            r_s1 = min(len(fine_onset_ref), r_s0 + r_len)
-            seg_len = r_s1 - r_s0
-            if seg_len >= 16:
-                ref_seg = fine_onset_ref[r_s0:r_s1]
-                rough_off_fine = round((blk.offset_samples / sample_rate) * sr / fine_hop)
-                best_off_fine = rough_off_fine
-                best_corr = -1.0
-                ref_norm = float(np.linalg.norm(ref_seg))
-                if ref_norm > 1e-8:
-                    for off_f in range(
-                        rough_off_fine - fine_search, rough_off_fine + fine_search + 1
-                    ):
-                        t_s0 = r_s0 + off_f
-                        t_s1 = t_s0 + seg_len
-                        if t_s0 < 0 or t_s1 > len(fine_onset_tgt):
-                            continue
-                        tgt_seg = fine_onset_tgt[t_s0:t_s1]
-                        t_norm = float(np.linalg.norm(tgt_seg))
-                        if t_norm <= 1e-8:
-                            continue
-                        corr = float(np.dot(ref_seg, tgt_seg) / (ref_norm * t_norm))
-                        if corr > best_corr:
-                            best_corr = corr
-                            best_off_fine = off_f
-                new_off_sample = round((best_off_fine * fine_hop / sr) * sample_rate)
-                new_tgt_start = max(0, blk.ref_start_sample + new_off_sample)
-                if not refined_blocks or new_tgt_start > refined_blocks[-1].target_start_sample:
-                    refined_blocks.append(
-                        SyncBlock(
-                            start_beat=blk.start_beat,
-                            end_beat=blk.end_beat,
-                            target_start_sample=new_tgt_start,
-                            ref_start_sample=blk.ref_start_sample,
-                            offset_samples=new_off_sample,
-                        )
-                    )
-                    continue
-            refined_blocks.append(blk)
-        blocks = refined_blocks
-
-    # 1小節(beats_per_bar)以上の連続欠落のみを欠落区間として報告する
-    missing_ranges = [(s_b, e_b) for s_b, e_b in missing_ranges if (e_b - s_b + 1) >= beats_per_bar]
+        )
 
     matched_count = sum(1 for e in entries if e.status == "matched")
     missing_count = sum(1 for e in entries if e.status == "missing")
@@ -865,6 +876,7 @@ def analyze_track_sync(
         blocks=blocks,
         missing_ranges=missing_ranges,
         summary_text="\n".join(lines),
+        ref_audio_path=str(ref_audio_path),
     )
 
     out_json = (work_dir or WORK_DIR).resolve() / "sync_plan.json"
@@ -876,6 +888,7 @@ def analyze_track_sync(
                 "target_track_ids": plan.target_track_ids,
                 "bpm": plan.bpm,
                 "sample_rate": plan.sample_rate,
+                "ref_audio_path": plan.ref_audio_path,
                 "blocks": [asdict(b) for b in plan.blocks],
                 "missing_ranges": plan.missing_ranges,
             },
@@ -887,23 +900,56 @@ def analyze_track_sync(
     return plan
 
 
-def _estimate_beat_grid_error_ticks(abs_beats_list: list[float]) -> tuple[float, int]:
-    """ノートの絶対拍位置から外れ値を除いた拍ズレ平均(ticks)と採用ノート数を返す。"""
-    if not abs_beats_list:
+def _estimate_beat_grid_error_ticks(
+    abs_beats_list: list[float], *, division: float = 1.0
+) -> tuple[float, int]:
+    """ノートの絶対拍位置から外れ値を除いたグリッドズレ平均(ticks)と採用ノート数を返す。"""
+    if not abs_beats_list or division <= 0.0:
         return 0.0, 0
-    # 裏拍や半拍ズレを除外し、拍頭付近(±120 ticks ≒ ±0.125拍)のノートだけを対象にする
-    near_beat_ticks = [
-        (b - round(b)) * TICKS_PER_QUARTER
+    step_ticks = TICKS_PER_QUARTER * division
+    max_err_ticks = min(120.0, step_ticks * 0.25)
+    near_grid_ticks = [
+        (b - round(b / division) * division) * TICKS_PER_QUARTER
         for b in abs_beats_list
-        if abs(b - round(b)) * TICKS_PER_QUARTER <= 120.0
+        if abs(b - round(b / division) * division) * TICKS_PER_QUARTER <= max_err_ticks
     ]
-    if len(near_beat_ticks) < 3:
-        return 0.0, len(near_beat_ticks)
+    if len(near_grid_ticks) < 3:
+        return 0.0, len(near_grid_ticks)
 
-    arr = np.asarray(near_beat_ticks, dtype=np.float64)
+    arr = np.asarray(near_grid_ticks, dtype=np.float64)
     med = float(np.median(arr))
     mad = float(np.median(np.abs(arr - med)))
-    cutoff = max(35.0, 2.0 * 1.4826 * mad)
+    cutoff = max(25.0, 2.0 * 1.4826 * mad)
+    inliers = arr[np.abs(arr - med) <= cutoff]
+    if len(inliers) == 0:
+        return 0.0, 0
+    return float(np.mean(inliers)), int(len(inliers))
+
+
+def _estimate_audio_onset_error_sec(
+    note_times_sec: list[float], ref_onset_times: np.ndarray
+) -> tuple[float, int]:
+    """MIDI ノート時刻と基準オーディオのオンセット時刻の差(外れ値除外平均秒)を返す。"""
+    if not note_times_sec or len(ref_onset_times) == 0:
+        return 0.0, 0
+    diffs: list[float] = []
+    for nt in note_times_sec:
+        idx = int(np.searchsorted(ref_onset_times, nt))
+        best_d = 999.0
+        for j in (idx - 1, idx):
+            if 0 <= j < len(ref_onset_times):
+                d = nt - float(ref_onset_times[j])
+                if abs(d) < abs(best_d):
+                    best_d = d
+        if abs(best_d) <= 0.06:
+            diffs.append(best_d)
+    if len(diffs) < 3:
+        return 0.0, len(diffs)
+
+    arr = np.asarray(diffs, dtype=np.float64)
+    med = float(np.median(arr))
+    mad = float(np.median(np.abs(arr - med)))
+    cutoff = max(0.015, 2.0 * 1.4826 * mad)
     inliers = arr[np.abs(arr - med) <= cutoff]
     if len(inliers) == 0:
         return 0.0, 0
@@ -914,13 +960,38 @@ def refine_sync_by_beat_average(
     client: SoundCraftClient,
     plan: SyncPlan,
     *,
+    refine_mode: str = "audio_onset",
     log_cb: Callable[[str], None] | None = None,
 ) -> int:
-    """同期後の各ブロックについて拍からのズレ(外れ値除外平均)分だけ全体位置を微調整する。"""
+    """同期後の各ブロックについて、オーディオオンセット基準または拍グリッド平均で位置を微調整する。"""
 
     def log(msg: str) -> None:
         if log_cb is not None:
             log_cb(msg)
+
+    if refine_mode == "none":
+        return 0
+
+    ref_onset_times: np.ndarray | None = None
+    if refine_mode == "audio_onset":
+        cand_path = Path(plan.ref_audio_path) if plan.ref_audio_path else WORK_DIR / "sync_ref.wav"
+        if cand_path.is_file():
+            y_ref, sr_onset = librosa.load(str(cand_path), sr=22050, mono=True)
+            ref_onset_times = librosa.onset.onset_detect(
+                y=y_ref, sr=sr_onset, hop_length=128, units="time", backtrack=True
+            )
+        else:
+            log(
+                "[微調整] 基準オーディオが見つからないため "
+                "4分音符グリッド基準へフォールバックします。"
+            )
+            refine_mode = "grid_quarter"
+
+    grid_divisions = {
+        "grid_quarter": 1.0,
+        "grid_eighth": 0.5,
+        "grid_16th": 0.25,
+    }
 
     session = client.session_inspect("summary")
     sr = int(session.get("sample_rate", plan.sample_rate))
@@ -969,18 +1040,33 @@ def refine_sync_by_beat_average(
                 start_ticks = int(note.get("start", note.get("start_ticks", 0)))
                 abs_beats_list.append(clip_start_beats + start_ticks / TICKS_PER_QUARTER)
 
-        mean_err_ticks, inlier_count = _estimate_beat_grid_error_ticks(abs_beats_list)
-        if not (5.0 <= abs(mean_err_ticks) <= 100.0) or inlier_count == 0:
-            continue
+        err_sec = 0.0
+        inlier_count = 0
+        detail_label = ""
+        if refine_mode == "audio_onset" and ref_onset_times is not None:
+            note_times_sec = [
+                _beats_to_sample(b, tempo_events, sr) / float(sr) for b in abs_beats_list
+            ]
+            err_sec, inlier_count = _estimate_audio_onset_error_sec(note_times_sec, ref_onset_times)
+            if not (0.002 <= abs(err_sec) <= 0.050) or inlier_count == 0:
+                continue
+            detail_label = f"オーディオオンセット差 {err_sec * 1000.0:+.1f} ms"
+        else:
+            division = grid_divisions.get(refine_mode, 1.0)
+            mean_err_ticks, inlier_count = _estimate_beat_grid_error_ticks(
+                abs_beats_list, division=division
+            )
+            if not (5.0 <= abs(mean_err_ticks) <= 100.0) or inlier_count == 0:
+                continue
+            local_bpm = tempo_events[0][1]
+            for at_s, t_bpm in tempo_events:
+                if at_s <= r_start:
+                    local_bpm = t_bpm
+                else:
+                    break
+            err_sec = (mean_err_ticks / TICKS_PER_QUARTER) * (60.0 / local_bpm)
+            detail_label = f"拍グリッド差 {err_sec * 1000.0:+.1f} ms ({mean_err_ticks:+.1f} ticks)"
 
-        # ブロック先頭付近のテンポでサンプル補正量を算出
-        local_bpm = tempo_events[0][1]
-        for at_s, t_bpm in tempo_events:
-            if at_s <= r_start:
-                local_bpm = t_bpm
-            else:
-                break
-        err_sec = (mean_err_ticks / TICKS_PER_QUARTER) * (60.0 / local_bpm)
         delta_samples = -round(err_sec * sr)
         if delta_samples == 0:
             continue
@@ -996,8 +1082,7 @@ def refine_sync_by_beat_average(
         beat = blk.start_beat % plan.beats_per_bar + 1
         log(
             f"[微調整] ブロック {blk_idx} (小節 {bar}.{beat}): "
-            f"拍ズレ平均 {err_sec * 1000.0:+.1f} ms ({mean_err_ticks:+.1f} ticks, "
-            f"有効ノート {inlier_count} 個) → {-err_sec * 1000.0:+.1f} ms 補正"
+            f"{detail_label} (有効ノート {inlier_count} 個) → {-err_sec * 1000.0:+.1f} ms 補正"
         )
 
     return adjusted_clips
@@ -1007,7 +1092,8 @@ def apply_sync_plan(
     client: SoundCraftClient,
     plan: SyncPlan,
     *,
-    refine_to_beat: bool = True,
+    refine_to_beat: bool | None = None,
+    refine_mode: str = "audio_onset",
     log_cb: Callable[[str], None] | None = None,
 ) -> int:
     """Dry-Run で作成した同期計画に基づき、全対象トラックへ同期編集を適用する。"""
@@ -1022,8 +1108,10 @@ def apply_sync_plan(
     if client.ensure_connected():
         log(f"SoundCraft を起動しました (port={client.port})")
 
+    ordered_blocks = sorted(plan.blocks, key=lambda b: b.target_start_sample)
+    # 先頭ブロックは先頭(0)を切り離さずにそのまま移動するため、2番目以降の境界のみ分割する
     split_points = sorted(
-        {blk.target_start_sample for blk in plan.blocks if blk.target_start_sample > 0}
+        {blk.target_start_sample for blk in ordered_blocks[1:] if blk.target_start_sample > 0}
     )
     total_moved = 0
 
@@ -1086,8 +1174,9 @@ def apply_sync_plan(
         total_moved += moved_for_track
         log(f"トラック {target_tid}: {len(split_points)} 箇所分割 / {moved_for_track} クリップ移動")
 
-    if refine_to_beat:
-        refine_sync_by_beat_average(client, plan, log_cb=log_cb)
+    effective_mode = "none" if refine_to_beat is False else refine_mode
+    if effective_mode != "none":
+        refine_sync_by_beat_average(client, plan, refine_mode=effective_mode, log_cb=log_cb)
 
     client.execute("edit.select", {"clips": [], "tracks": [], "start": 0, "end": 0})
     log(

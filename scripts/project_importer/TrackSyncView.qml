@@ -157,11 +157,20 @@ ColumnLayout {
                     Layout.fillWidth: true
                 }
 
-                CheckBox {
-                    checked: root.syncBridge.refineBeatGrid
+                Label {
+                    text: "微調整基準:"
+                }
+
+                ComboBox {
+                    id: refineModeCombo
+
+                    Layout.preferredWidth: 230
+                    currentIndex: root.syncBridge.refineModeIndex
                     enabled: !root.syncBridge.busy
-                    text: "同期後に拍ズレ平均(外れ値除外)で位置微調整"
-                    onToggled: root.syncBridge.refineBeatGrid = checked
+                    model: root.syncBridge.refineModeLabels
+                    onActivated: function (index) {
+                        root.syncBridge.refineModeIndex = index;
+                    }
                 }
             }
         }

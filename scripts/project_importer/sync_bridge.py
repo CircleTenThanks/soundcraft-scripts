@@ -47,7 +47,14 @@ class TrackSyncBridge(QObject):
         self._scale_mode_index = 0  # 0: 1.0x, 1: 2.0x, 2: 0.5x
         self._search_beats = 16.0
         self._similarity_threshold = 0.55
-        self._refine_beat_grid = True
+        self._refine_mode_index = 0
+        self._refine_modes = [
+            "audio_onset",
+            "grid_quarter",
+            "grid_eighth",
+            "grid_16th",
+            "none",
+        ]
         self._report_text = (
             "「トラック一覧を更新」後、基準トラックと"
             "調整対象トラック(複数可)を選んで解析を実行してください。"
@@ -292,16 +299,27 @@ class TrackSyncBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    @Property(bool, notify=paramsChanged)
-    def refineBeatGrid(self) -> bool:
-        """同期時に拍からのズレ平均で微調整を行うかどうか。"""
-        return self._refine_beat_grid
+    @Property(list, constant=True)
+    def refineModeLabels(self) -> list[str]:
+        """位置微調整基準の選択肢一覧。"""
+        return [
+            "オーディオオンセット合わせ (推奨)",
+            "4分音符グリッド平均",
+            "8分音符グリッド平均",
+            "16分音符グリッド平均",
+            "微調整なし",
+        ]
 
-    @refineBeatGrid.setter
-    def refineBeatGrid(self, value: bool) -> None:
-        val = bool(value)
-        if self._refine_beat_grid != val:
-            self._refine_beat_grid = val
+    @Property(int, notify=paramsChanged)
+    def refineModeIndex(self) -> int:
+        """選択中の位置微調整基準インデックス。"""
+        return self._refine_mode_index
+
+    @refineModeIndex.setter
+    def refineModeIndex(self, value: int) -> None:
+        idx = max(0, min(len(self._refine_modes) - 1, int(value)))
+        if self._refine_mode_index != idx:
+            self._refine_mode_index = idx
             self.paramsChanged.emit()
 
     @Slot()
@@ -314,12 +332,12 @@ class TrackSyncBridge(QObject):
         self.busyChanged.emit()
         port = int(self._get_port())
         plan = self._plan
-        refine = self._refine_beat_grid
+        refine_mode = self._refine_modes[self._refine_mode_index]
 
         def worker() -> None:
             try:
                 client = SoundCraftClient(port=port)
-                apply_sync_plan(client, plan, refine_to_beat=refine, log_cb=self._log_cb)
+                apply_sync_plan(client, plan, refine_mode=refine_mode, log_cb=self._log_cb)
             except (ValueError, SoundCraftError, OSError) as exc:
                 self._log_cb(f"同期反映エラー: {exc}")
             finally:
