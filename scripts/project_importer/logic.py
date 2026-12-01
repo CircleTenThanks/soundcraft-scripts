@@ -1,15 +1,57 @@
-"""素材インポート（FLAC + スケッチ/アレンジ MIDI）および MIDI テンポ読み取りロジック。"""
+"""素材インポート（マルチ形式メディア対応）および MIDI テンポ・トラックカラー制御ロジック。"""
 
 from __future__ import annotations
 
+import colorsys
 import json
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import mido
 
-from scripts.common.soundcraft_client import SoundCraftClient
+from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+
+AUDIO_EXTENSIONS = {".flac", ".wav", ".aiff", ".aif", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
+MIDI_EXTENSIONS = {".mid", ".midi"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+
+# 視認性の高い 20 色パレット (RGB)
+TRACK_COLOR_PALETTE: tuple[tuple[int, int, int], ...] = (
+    (66, 133, 244),  # Blue
+    (234, 67, 53),  # Red
+    (52, 168, 83),  # Green
+    (251, 188, 5),  # Amber
+    (171, 71, 188),  # Purple
+    (0, 172, 193),  # Cyan
+    (255, 112, 67),  # Deep Orange
+    (124, 179, 66),  # Light Green
+    (92, 107, 192),  # Indigo
+    (236, 64, 122),  # Pink
+    (38, 166, 154),  # Teal
+    (255, 167, 38),  # Orange
+    (141, 110, 99),  # Brown
+    (120, 144, 156),  # Blue Grey
+    (41, 182, 246),  # Light Blue
+    (156, 204, 101),  # Lime
+    (255, 202, 40),  # Yellow
+    (126, 87, 194),  # Deep Purple
+    (239, 83, 80),  # Coral
+    (38, 198, 218),  # Aqua
+)
+
+
+def detect_media_kind(path: str | Path) -> str:
+    """ファイル拡張子から取り込み種別 ('audio' | 'midi' | 'video' | 'unknown') を判定する。"""
+    ext = Path(path).suffix.lower()
+    if ext in AUDIO_EXTENSIONS:
+        return "audio"
+    if ext in MIDI_EXTENSIONS:
+        return "midi"
+    if ext in VIDEO_EXTENSIONS:
+        return "video"
+    return "unknown"
 
 
 @dataclass(frozen=True)
@@ -57,6 +99,23 @@ class ImportResult:
     audio_tracks: list[int]
     sketch_tracks: list[int]
     arrange_tracks: list[int]
+
+
+@dataclass(frozen=True)
+class MediaImportSpec:
+    """マルチ形式メディアインポートの 1 ファイル指定。"""
+
+    path: Path
+    track_names: list[str]
+
+
+@dataclass(frozen=True)
+class MultiImportResult:
+    """マルチ形式メディアインポートの反映結果。"""
+
+    audio_tracks: list[int]
+    midi_tracks: list[int]
+    video_tracks: list[int]
 
 
 def inspect_midi_file(midi_path: str | Path) -> MidiFileInfo:
@@ -412,9 +471,224 @@ def import_project_assets(
             f"{midi_volume_db:+.1f} dB に設定しました。"
         )
 
+    assign_unique_track_colors(
+        client,
+        [*audio_tracks, *sketch_tracks, *arrange_tracks],
+        log_cb=log,
+    )
     log("SoundCraft への反映が完了しました。")
     return ImportResult(
         audio_tracks=audio_tracks,
         sketch_tracks=sketch_tracks,
         arrange_tracks=arrange_tracks,
+    )
+
+
+def _collect_used_track_colors(
+    client: SoundCraftClient,
+    exclude_ids: set[int],
+) -> set[tuple[int, int, int]]:
+    """既存トラックの現在の RGB カラーを track.save_preset 経由で収集する。"""
+    used: set[tuple[int, int, int]] = set()
+    try:
+        session = client.session_inspect("summary")
+    except SoundCraftError:
+        return used
+
+    tracks = [
+        int(t["id"])
+        for t in session.get("tracks", [])
+        if "id" in t and t.get("kind") not in {"master", "vca"} and int(t["id"]) not in exclude_ids
+    ]
+    if not tracks:
+        return used
+
+    with tempfile.TemporaryDirectory(prefix="sc_colors_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for tid in tracks:
+            out_path = tmp_root / f"tr_{tid}.json"
+            try:
+                client.execute("track.save_preset", {"track": tid, "path": str(out_path)})
+                data = json.loads(out_path.read_text(encoding="utf-8"))
+                col = data.get("color")
+                if isinstance(col, list) and len(col) == 3:
+                    used.add((int(col[0]), int(col[1]), int(col[2])))
+            except (SoundCraftError, OSError, ValueError, TypeError):
+                continue
+    return used
+
+
+def _pick_distinct_color(used: set[tuple[int, int, int]]) -> tuple[int, int, int]:
+    """既存使用色と重複しない RGB カラーを選出する。"""
+    for rgb in TRACK_COLOR_PALETTE:
+        if rgb not in used:
+            return rgb
+
+    # 全パレット使用済み時は、既存色から最も離れた色相・明度を生成する
+    best_rgb = (100, 180, 240)
+    best_dist = -1.0
+    for step in range(36):
+        hue = (step * 0.61803398875) % 1.0
+        r_f, g_f, b_f = colorsys.hsv_to_rgb(hue, 0.72, 0.90)
+        cand = (int(round(r_f * 255)), int(round(g_f * 255)), int(round(b_f * 255)))
+        if cand in used:
+            continue
+        min_d = min(
+            (cand[0] - u[0]) ** 2 + (cand[1] - u[1]) ** 2 + (cand[2] - u[2]) ** 2 for u in used
+        )
+        if min_d > best_dist:
+            best_dist = float(min_d)
+            best_rgb = cand
+    return best_rgb
+
+
+def assign_unique_track_colors(
+    client: SoundCraftClient,
+    track_ids: list[int],
+    *,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[int, tuple[int, int, int]]:
+    """指定された各トラックへ既存トラックと重複しない固有 RGB カラーを設定する。"""
+    if not track_ids:
+        return {}
+
+    unique_ids = list(dict.fromkeys(int(tid) for tid in track_ids))
+    used = _collect_used_track_colors(client, set(unique_ids))
+    assigned: dict[int, tuple[int, int, int]] = {}
+
+    for tid in unique_ids:
+        rgb = _pick_distinct_color(used)
+        used.add(rgb)
+        try:
+            client.execute("track.color", {"tracks": [tid], "color": list(rgb)})
+            assigned[tid] = rgb
+            if log_cb is not None:
+                log_cb(f"トラック {tid} に固有カラー RGB{list(rgb)} を設定しました。")
+        except SoundCraftError as exc:
+            if log_cb is not None:
+                log_cb(f"警告: トラック {tid} のカラー設定に失敗しました: {exc}")
+    return assigned
+
+
+def _extract_imported_track_ids(res: object) -> list[int]:
+    """file.import_* の応答 JSON から新規作成されたトラック ID 一覧を取り出す。"""
+    if not isinstance(res, dict):
+        return []
+    if isinstance(res.get("tracks"), list):
+        return [int(tid) for tid in res["tracks"]]
+    if isinstance(res.get("imported"), list):
+        return [
+            int(item["track"])
+            for item in res["imported"]
+            if isinstance(item, dict) and "track" in item
+        ]
+    return []
+
+
+def import_media_assets(
+    client: SoundCraftClient,
+    items: list[MediaImportSpec],
+    *,
+    instrument_plugin_id: str | None = None,
+    instrument_preset_path: str | Path | None = None,
+    audio_volume_db: float = -20.0,
+    midi_volume_db: float = 0.0,
+    log_cb: Callable[[str], None] | None = None,
+) -> MultiImportResult:
+    """任意個数の音声・MIDI・動画ファイルを拡張子に応じた適切なトラックへ取り込む。"""
+
+    def log(message: str) -> None:
+        if log_cb is not None:
+            log_cb(message)
+
+    if not items:
+        raise ValueError("インポート対象のファイルが指定されていません。")
+
+    resolved_items: list[tuple[str, MediaImportSpec, Path]] = []
+    for spec in items:
+        path = Path(spec.path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"ファイルが存在しません: {path}")
+        kind = detect_media_kind(path)
+        if kind == "unknown":
+            raise ValueError(f"未対応のファイル形式です: {path.name}")
+        resolved_items.append((kind, spec, path))
+
+    log(f"SoundCraft (port={client.port}) へ接続確認中...")
+    if client.ensure_connected():
+        log(f"SoundCraft を起動しました (port={client.port})")
+    session = client.session_inspect("summary")
+    log(f"接続成功: セッション「{session.get('name', 'Untitled')}」")
+
+    preset_path = Path(instrument_preset_path).resolve() if instrument_preset_path else None
+    audio_tracks: list[int] = []
+    midi_tracks: list[int] = []
+    video_tracks: list[int] = []
+    created_all: list[int] = []
+
+    for kind, spec, path in resolved_items:
+        if kind == "audio":
+            log(f"音声ファイルをインポート中: {path.name}")
+            res = client.execute("file.import_audio", {"path": str(path), "at": 0})
+            tids = _extract_imported_track_ids(res)
+            for idx, tid in enumerate(tids):
+                if idx < len(spec.track_names) and spec.track_names[idx].strip():
+                    _safe_rename_track(client, tid, spec.track_names[idx], log)
+                client.execute("mix.volume", {"tracks": [tid], "db": float(audio_volume_db)})
+                log(f"オーディオトラック {tid} の音量を {audio_volume_db:+.1f} dB に設定しました。")
+            audio_tracks.extend(tids)
+            created_all.extend(tids)
+
+        elif kind == "midi":
+            log(f"MIDI ファイルをインポート中: {path.name}")
+            res = client.execute("file.import_midi", {"path": str(path), "at": 0})
+            tids = _extract_imported_track_ids(res)
+            log(f"インストゥルメンタルトラックを作成: {tids}")
+            _apply_track_names_and_instrument(
+                client,
+                tids,
+                spec.track_names,
+                instrument_plugin_id,
+                preset_path,
+                log,
+            )
+            if abs(float(midi_volume_db)) > 1e-6:
+                for tid in tids:
+                    client.execute("mix.volume", {"tracks": [tid], "db": float(midi_volume_db)})
+                log(f"MIDI トラック {tids} の音量を {midi_volume_db:+.1f} dB に設定しました。")
+            midi_tracks.extend(tids)
+            created_all.extend(tids)
+
+        elif kind == "video":
+            log(f"動画ファイルをインポート中: {path.name}")
+            res = client.execute("file.import_video", {"path": str(path), "at": 0})
+            tids = _extract_imported_track_ids(res)
+            if tids:
+                # 動画取り込みで作成されたトラックのリネームと、オーディオトラックへの音量適用
+                post_session = client.session_inspect("summary")
+                kind_by_id = {
+                    int(t["id"]): str(t.get("kind", ""))
+                    for t in post_session.get("tracks", [])
+                    if "id" in t
+                }
+                for idx, tid in enumerate(tids):
+                    if idx < len(spec.track_names) and spec.track_names[idx].strip():
+                        _safe_rename_track(client, tid, spec.track_names[idx], log)
+                    if kind_by_id.get(tid) == "audio":
+                        client.execute(
+                            "mix.volume", {"tracks": [tid], "db": float(audio_volume_db)}
+                        )
+                        log(
+                            f"動画音声トラック {tid} の音量を "
+                            f"{audio_volume_db:+.1f} dB に設定しました。"
+                        )
+            video_tracks.extend(tids)
+            created_all.extend(tids)
+
+    assign_unique_track_colors(client, created_all, log_cb=log)
+    log("SoundCraft へのマルチ素材反映が完了しました。")
+    return MultiImportResult(
+        audio_tracks=audio_tracks,
+        midi_tracks=midi_tracks,
+        video_tracks=video_tracks,
     )

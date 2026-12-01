@@ -12,8 +12,10 @@ from scripts.common.qml_host import run_qml_app
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.project_importer.logic import (
     InstrumentPlugin,
+    MediaImportSpec,
     apply_instrument_to_existing_tracks,
-    import_project_assets,
+    detect_media_kind,
+    import_media_assets,
     inspect_midi_file,
     list_instrument_plugins,
     list_instrument_tracks,
@@ -24,16 +26,22 @@ from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
 
 
+def _empty_media_item() -> dict[str, Any]:
+    return {
+        "path": "",
+        "kind": "none",
+        "kindLabel": "未選択",
+        "summaryText": "",
+        "trackItems": [],
+    }
+
+
 class ProjectImporterBridge(QObject):
     """QML 画面と Python 側のインポート・テンポ・音源・トラック名ロジックを仲介するブリッジ。"""
 
     portChanged = Signal()
+    mediaItemsChanged = Signal()
     flacPathChanged = Signal()
-    audioTrackNameChanged = Signal()
-    sketchMidiPathChanged = Signal()
-    arrangeMidiPathChanged = Signal()
-    sketchTracksChanged = Signal()
-    arrangeTracksChanged = Signal()
     instrumentListChanged = Signal()
     selectedInstrumentIndexChanged = Signal()
     sessionTracksChanged = Signal()
@@ -50,14 +58,7 @@ class ProjectImporterBridge(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._port = 7801
-        self._flac_path = ""
-        self._audio_track_name = ""
-        self._sketch_midi_path = ""
-        self._arrange_midi_path = ""
-        self._sketch_tracks_text = "未選択"
-        self._arrange_tracks_text = "未選択"
-        self._sketch_track_items: list[dict[str, Any]] = []
-        self._arrange_track_items: list[dict[str, Any]] = []
+        self._media_items: list[dict[str, Any]] = [_empty_media_item()]
 
         self._instrument_options: list[InstrumentPlugin | None] = [None]
         self._instrument_labels: list[str] = ["既定 (変更しない)"]
@@ -126,65 +127,17 @@ class ProjectImporterBridge(QObject):
             self._port = value
             self.portChanged.emit()
 
+    @Property("QVariantList", notify=mediaItemsChanged)
+    def mediaItems(self) -> list[dict[str, Any]]:
+        return self._media_items
+
     @Property(str, notify=flacPathChanged)
     def flacPath(self) -> str:
-        return self._flac_path
-
-    @flacPath.setter
-    def flacPath(self, value: str) -> None:
-        if self._flac_path != value:
-            self._flac_path = value
-            self.flacPathChanged.emit()
-            trimmed = value.strip()
-            self.audioTrackName = Path(trimmed).stem if trimmed else ""
-
-    @Property(str, notify=audioTrackNameChanged)
-    def audioTrackName(self) -> str:
-        return self._audio_track_name
-
-    @audioTrackName.setter
-    def audioTrackName(self, value: str) -> None:
-        if self._audio_track_name != value:
-            self._audio_track_name = value
-            self.audioTrackNameChanged.emit()
-
-    @Property(str, notify=sketchMidiPathChanged)
-    def sketchMidiPath(self) -> str:
-        return self._sketch_midi_path
-
-    @sketchMidiPath.setter
-    def sketchMidiPath(self, value: str) -> None:
-        if self._sketch_midi_path != value:
-            self._sketch_midi_path = value
-            self.sketchMidiPathChanged.emit()
-            self._inspect_midi(value, role="sketch")
-
-    @Property(str, notify=arrangeMidiPathChanged)
-    def arrangeMidiPath(self) -> str:
-        return self._arrange_midi_path
-
-    @arrangeMidiPath.setter
-    def arrangeMidiPath(self, value: str) -> None:
-        if self._arrange_midi_path != value:
-            self._arrange_midi_path = value
-            self.arrangeMidiPathChanged.emit()
-            self._inspect_midi(value, role="arrange")
-
-    @Property(str, notify=sketchTracksChanged)
-    def sketchTracksText(self) -> str:
-        return self._sketch_tracks_text
-
-    @Property("QVariantList", notify=sketchTracksChanged)
-    def sketchTrackItems(self) -> list[dict[str, Any]]:
-        return self._sketch_track_items
-
-    @Property(str, notify=arrangeTracksChanged)
-    def arrangeTracksText(self) -> str:
-        return self._arrange_tracks_text
-
-    @Property("QVariantList", notify=arrangeTracksChanged)
-    def arrangeTrackItems(self) -> list[dict[str, Any]]:
-        return self._arrange_track_items
+        """互換用: 選択中の先頭オーディオファイルパスを返す。"""
+        for item in self._media_items:
+            if item.get("kind") == "audio" and str(item.get("path", "")).strip():
+                return str(item["path"]).strip()
+        return ""
 
     @Property("QStringList", notify=instrumentListChanged)
     def instrumentLabels(self) -> list[str]:
@@ -235,47 +188,93 @@ class ProjectImporterBridge(QObject):
     def logText(self) -> str:
         return self._log_text
 
-    def _inspect_midi(self, path_str: str, *, role: str) -> None:
-        """選択された MIDI からトラック一覧を読み取る。"""
+    def _build_media_item(self, path_str: str) -> dict[str, Any]:
+        """選択されたメディアファイルの種別とトラック情報を構築する。"""
         trimmed = path_str.strip()
-        track_items: list[dict[str, Any]] = []
         if not trimmed:
-            tracks_text = "未選択"
-        else:
+            return _empty_media_item()
+
+        kind = detect_media_kind(trimmed)
+        if kind == "midi":
             try:
                 info = inspect_midi_file(trimmed)
-                tracks_text = info.tracks_summary
                 track_items = [
                     {
-                        "originalName": t.name,
-                        "noteCount": t.note_count,
+                        "originalName": f"{t.name} ({t.note_count} notes)",
                         "editedName": t.name,
                     }
                     for t in info.tracks
                 ]
+                return {
+                    "path": trimmed,
+                    "kind": "midi",
+                    "kindLabel": "MIDI",
+                    "summaryText": info.tracks_summary,
+                    "trackItems": track_items,
+                }
             except Exception as exc:
-                tracks_text = f"読取エラー: {exc}"
+                return {
+                    "path": trimmed,
+                    "kind": "midi",
+                    "kindLabel": "MIDI (読取エラー)",
+                    "summaryText": f"読取エラー: {exc}",
+                    "trackItems": [],
+                }
 
-        if role == "sketch":
-            self._sketch_tracks_text = tracks_text
-            self._sketch_track_items = track_items
-            self.sketchTracksChanged.emit()
+        if kind in {"audio", "video"}:
+            stem = Path(trimmed).stem
+            kind_label = "音声" if kind == "audio" else "動画"
+            return {
+                "path": trimmed,
+                "kind": kind,
+                "kindLabel": kind_label,
+                "summaryText": f"{kind_label}トラック 1 件",
+                "trackItems": [{"originalName": Path(trimmed).name, "editedName": stem}],
+            }
+
+        return {
+            "path": trimmed,
+            "kind": "unknown",
+            "kindLabel": "未対応形式",
+            "summaryText": f"未対応の拡張子です: {Path(trimmed).suffix}",
+            "trackItems": [],
+        }
+
+    @Slot()
+    def addMediaRow(self) -> None:
+        """素材ファイル入力行を 1 行追加する。"""
+        self._media_items.append(_empty_media_item())
+        self.mediaItemsChanged.emit()
+
+    @Slot(int)
+    def removeMediaRow(self, index: int) -> None:
+        """指定インデックスの素材ファイル入力行を削除する（残り 1 行時はクリア）。"""
+        if not (0 <= index < len(self._media_items)):
+            return
+        if len(self._media_items) <= 1:
+            self._media_items[0] = _empty_media_item()
         else:
-            self._arrange_tracks_text = tracks_text
-            self._arrange_track_items = track_items
-            self.arrangeTracksChanged.emit()
+            self._media_items.pop(index)
+        self.mediaItemsChanged.emit()
+        self.flacPathChanged.emit()
 
     @Slot(int, str)
-    def setSketchTrackName(self, index: int, new_name: str) -> None:
-        """スケッチ MIDI 側トラックの反映後名称を更新する。"""
-        if 0 <= index < len(self._sketch_track_items):
-            self._sketch_track_items[index]["editedName"] = new_name
+    def setMediaPath(self, index: int, new_path: str) -> None:
+        """指定行のファイルパスを設定し、種別・トラック情報を更新する。"""
+        if not (0 <= index < len(self._media_items)):
+            return
+        self._media_items[index] = self._build_media_item(new_path)
+        self.mediaItemsChanged.emit()
+        self.flacPathChanged.emit()
 
-    @Slot(int, str)
-    def setArrangeTrackName(self, index: int, new_name: str) -> None:
-        """アレンジ MIDI 側トラックの反映後名称を更新する。"""
-        if 0 <= index < len(self._arrange_track_items):
-            self._arrange_track_items[index]["editedName"] = new_name
+    @Slot(int, int, str)
+    def setMediaTrackName(self, item_index: int, track_index: int, new_name: str) -> None:
+        """指定行・指定トラックの反映後名称を更新する。"""
+        if not (0 <= item_index < len(self._media_items)):
+            return
+        track_items = self._media_items[item_index].get("trackItems", [])
+        if 0 <= track_index < len(track_items):
+            track_items[track_index]["editedName"] = new_name
 
     @Slot()
     def refreshInstruments(self) -> None:
@@ -427,27 +426,29 @@ class ProjectImporterBridge(QObject):
 
     @Slot()
     def applyToSoundCraft(self) -> None:
-        """入力された素材・トラック名・音源・テンポを SoundCraft へ反映する。"""
+        """入力された全素材・トラック名・音源・初期音量を SoundCraft へ反映する。"""
         if self._busy:
             return
 
-        if not self._flac_path.strip():
-            self._append_log("エラー: FLAC ファイルパスを指定してください。")
-            return
-        if not self._sketch_midi_path.strip() or not self._arrange_midi_path.strip():
-            self._append_log("エラー: スケッチ MIDI とアレンジ MIDI の両方を指定してください。")
+        specs: list[MediaImportSpec] = []
+        for item in self._media_items:
+            raw_path = str(item.get("path", "")).strip()
+            if not raw_path:
+                continue
+            if item.get("kind") == "unknown":
+                self._append_log(f"エラー: 未対応のファイル形式が含まれています: {raw_path}")
+                return
+            names = [str(t.get("editedName", "")) for t in item.get("trackItems", [])]
+            specs.append(MediaImportSpec(path=Path(raw_path), track_names=names))
+
+        if not specs:
+            self._append_log("エラー: 取り込むメディアファイルを 1 つ以上指定してください。")
             return
 
         self._busy = True
         self.busyChanged.emit()
 
         port = self._port
-        flac = self._flac_path.strip()
-        audio_name = self._audio_track_name.strip() or None
-        sketch = self._sketch_midi_path.strip()
-        arrange = self._arrange_midi_path.strip()
-        sketch_names = [str(item["editedName"]) for item in self._sketch_track_items]
-        arrange_names = [str(item["editedName"]) for item in self._arrange_track_items]
         selected_opt = self._instrument_options[self._selected_instrument_index]
         plugin_id = selected_opt.id if selected_opt and selected_opt.preset_path is None else None
         preset_path = selected_opt.preset_path if selected_opt else None
@@ -461,16 +462,11 @@ class ProjectImporterBridge(QObject):
             try:
                 client = SoundCraftClient(port=port)
                 try:
-                    import_project_assets(
+                    import_media_assets(
                         client,
-                        flac,
-                        sketch,
-                        arrange,
+                        specs,
                         instrument_plugin_id=plugin_id,
                         instrument_preset_path=preset_path,
-                        audio_track_name=audio_name,
-                        sketch_track_names=sketch_names,
-                        arrange_track_names=arrange_names,
                         audio_volume_db=audio_vol,
                         midi_volume_db=midi_vol,
                         log_cb=self._append_log,
@@ -482,21 +478,16 @@ class ProjectImporterBridge(QObject):
                         f"接続エラーが発生したため SoundCraft を再起動して再試行します: {exc}"
                     )
                     client.restart()
-                    import_project_assets(
+                    import_media_assets(
                         client,
-                        flac,
-                        sketch,
-                        arrange,
+                        specs,
                         instrument_plugin_id=plugin_id,
                         instrument_preset_path=preset_path,
-                        audio_track_name=audio_name,
-                        sketch_track_names=sketch_names,
-                        arrange_track_names=arrange_names,
                         audio_volume_db=audio_vol,
                         midi_volume_db=midi_vol,
                         log_cb=self._append_log,
                     )
-            except (FileNotFoundError, SoundCraftError, OSError) as exc:
+            except (FileNotFoundError, ValueError, SoundCraftError, OSError) as exc:
                 self._append_log(f"エラー: {exc}")
             except Exception as exc:
                 self._append_log(f"予期しないエラー: {exc}")

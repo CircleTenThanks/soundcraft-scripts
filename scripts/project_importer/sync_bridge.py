@@ -44,7 +44,8 @@ class TrackSyncBridge(QObject):
         self._track_labels: list[str] = ["(トラック未取得)"]
         self._ref_track_index = 0
         self._target_track_items: list[dict[str, Any]] = []
-        self._scale_mode_index = 0  # 0: 1.0x, 1: 2.0x, 2: 0.5x
+        self._scale_mode_index = 0  # 0: 1.0x, 1: 2.0x, 2: 0.5x, 3: 任意録音BPM補正
+        self._recorded_bpm = 120.0
         self._search_beats = 16.0
         self._similarity_threshold = 0.55
         self._refine_mode_index = 0
@@ -68,17 +69,34 @@ class TrackSyncBridge(QObject):
 
     @Slot(list)
     def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
+        prev_ref_id: int | None = None
+        if 0 <= self._ref_track_index < len(self._tracks):
+            prev_ref_id = int(self._tracks[self._ref_track_index]["id"])
+        prev_checked_ids = {
+            int(item["id"]) for item in self._target_track_items if item.get("checked")
+        }
+        had_previous = len(self._tracks) > 0
+
         self._tracks = tracks
         if tracks:
             self._track_labels = [f"{t['name']} ({t['kind']}, id:{t['id']})" for t in tracks]
             audio_idx = next((i for i, t in enumerate(tracks) if t.get("kind") == "audio"), 0)
+            if prev_ref_id is not None:
+                audio_idx = next(
+                    (i for i, t in enumerate(tracks) if int(t["id"]) == prev_ref_id),
+                    audio_idx,
+                )
             self._ref_track_index = audio_idx
             self._target_track_items = [
                 {
                     "id": int(t["id"]),
                     "name": str(t["name"]),
                     "kind": str(t["kind"]),
-                    "checked": (i != audio_idx and str(t.get("kind")) in {"instrument", "midi"}),
+                    "checked": (
+                        (int(t["id"]) in prev_checked_ids)
+                        if had_previous
+                        else (i != audio_idx and str(t.get("kind")) in {"instrument", "midi"})
+                    ),
                 }
                 for i, t in enumerate(tracks)
             ]
@@ -131,8 +149,19 @@ class TrackSyncBridge(QObject):
 
     @scaleModeIndex.setter
     def scaleModeIndex(self, value: int) -> None:
-        if value in {0, 1, 2} and self._scale_mode_index != value:
+        if value in {0, 1, 2, 3} and self._scale_mode_index != value:
             self._scale_mode_index = value
+            self.paramsChanged.emit()
+
+    @Property(float, notify=paramsChanged)
+    def recordedBpm(self) -> float:
+        return self._recorded_bpm
+
+    @recordedBpm.setter
+    def recordedBpm(self, value: float) -> None:
+        val = max(20.0, min(400.0, float(value)))
+        if abs(self._recorded_bpm - val) > 1e-6:
+            self._recorded_bpm = val
             self.paramsChanged.emit()
 
     @Property(float, notify=paramsChanged)
@@ -212,8 +241,7 @@ class TrackSyncBridge(QObject):
         """選択された調整対象トラック群の全 MIDI ノートを指定倍率へ変換する。"""
         if self._busy or not self._tracks:
             return
-        factor = {0: 1.0, 1: 2.0, 2: 0.5}.get(self._scale_mode_index, 1.0)
-        if factor == 1.0:
+        if self._scale_mode_index == 0:
             self._log_cb("倍率が「そのまま (1.0x)」のためノート変換をスキップしました。")
             return
 
@@ -224,12 +252,28 @@ class TrackSyncBridge(QObject):
 
         target_ids = [int(t["id"]) for t in selected]
         port = int(self._get_port())
+        mode_idx = self._scale_mode_index
+        recorded_bpm = float(self._recorded_bpm)
         self._busy = True
         self.busyChanged.emit()
 
         def worker() -> None:
             try:
                 client = SoundCraftClient(port=port)
+                if mode_idx == 3:
+                    client.ensure_connected()
+                    session = client.session_inspect("summary")
+                    tempo_list = session.get("tempo", [])
+                    session_bpm = float(tempo_list[0].get("bpm", 120.0)) if tempo_list else 120.0
+                    if recorded_bpm <= 0:
+                        raise ValueError("録音時 BPM は 0 より大きい値を指定してください。")
+                    factor = session_bpm / recorded_bpm
+                    self._log_cb(
+                        f"任意録音テンポ補正: 録音時 {recorded_bpm:.2f} BPM → "
+                        f"セッション {session_bpm:.2f} BPM (倍率 {factor:.6f}x)"
+                    )
+                else:
+                    factor = {1: 2.0, 2: 0.5}[mode_idx]
                 scale_tracks_midi_notes(client, target_ids, factor=factor, log_cb=self._log_cb)
             except (ValueError, SoundCraftError, OSError) as exc:
                 self._log_cb(f"ノートスケーリングエラー: {exc}")

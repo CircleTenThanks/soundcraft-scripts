@@ -82,41 +82,58 @@ def scale_tracks_midi_notes(
     if client.ensure_connected():
         log(f"SoundCraft を起動しました (port={client.port})")
 
-    total_edited = 0
+    # 進捗割合 (%) を算出するため、事前に対象クリップ・ノートを収集する
+    clip_tasks: list[tuple[int, int, list[tuple[int, dict[str, Any]]]]] = []
+    total_notes = 0
     for track_id in track_ids:
         tr = client.track_inspect(track_id)
         if tr.get("kind") not in {"instrument", "midi"}:
             log(f"スキップ: トラック {track_id} は MIDI トラックではありません。")
             continue
-
-        clips = tr.get("clips", [])
-        track_edited = 0
-        for clip in clips:
+        for clip in tr.get("clips", []):
             clip_id = int(clip["id"])
             notes_res = client.execute("midi.notes", {"clip": clip_id})
             notes = notes_res if isinstance(notes_res, list) else notes_res.get("notes", [])
             indexed_notes = list(enumerate(notes))
             if factor >= 1.0:
                 indexed_notes.reverse()
-            for idx, note in indexed_notes:
-                start_val = note.get("start", note.get("start_ticks", 0))
-                length_val = note.get("length", note.get("length_ticks", 1))
-                new_start = round(int(start_val) * factor)
-                new_len = max(1, round(int(length_val) * factor))
-                client.execute(
-                    "midi.note_edit",
-                    {
-                        "clip": clip_id,
-                        "index": idx,
-                        "start_ticks": new_start,
-                        "length_ticks": new_len,
-                    },
-                )
-                track_edited += 1
-        total_edited += track_edited
-        log(f"トラック {track_id} の MIDI ノート {track_edited} 個を {factor} 倍に変換しました。")
+            clip_tasks.append((track_id, clip_id, indexed_notes))
+            total_notes += len(indexed_notes)
 
-    return total_edited
+    if total_notes == 0:
+        log("変換対象の MIDI ノートが見つかりませんでした。")
+        return 0
+
+    processed = 0
+    last_reported_pct = -1
+    edited_by_track: dict[int, int] = {}
+
+    for track_id, clip_id, indexed_notes in clip_tasks:
+        for idx, note in indexed_notes:
+            start_val = note.get("start", note.get("start_ticks", 0))
+            length_val = note.get("length", note.get("length_ticks", 1))
+            new_start = round(int(start_val) * factor)
+            new_len = max(1, round(int(length_val) * factor))
+            client.execute(
+                "midi.note_edit",
+                {
+                    "clip": clip_id,
+                    "index": idx,
+                    "start_ticks": new_start,
+                    "length_ticks": new_len,
+                },
+            )
+            processed += 1
+            edited_by_track[track_id] = edited_by_track.get(track_id, 0) + 1
+            pct = (processed * 100) // total_notes
+            if pct >= last_reported_pct + 10 or processed == total_notes:
+                last_reported_pct = pct
+                log(f"ノート倍率補正 進捗: {pct}% ({processed}/{total_notes} notes)")
+
+    for track_id, count in edited_by_track.items():
+        log(f"トラック {track_id} の MIDI ノート {count} 個を {factor:.6g} 倍に変換しました。")
+
+    return processed
 
 
 BOUNCE_TIMEOUT_SEC = 180.0

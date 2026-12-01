@@ -103,9 +103,36 @@ ColumnLayout {
                     Layout.preferredWidth: 260
                     currentIndex: root.syncBridge.scaleModeIndex
                     enabled: !root.syncBridge.busy
-                    model: ["そのまま (1.0x)", "2 倍にする (2.0x: 60→120BPM 等)", "0.5 倍にする (0.5x)"]
+                    model: ["そのまま (1.0x)", "2 倍にする (2.0x: 60→120BPM 等)", "0.5 倍にする (0.5x)", "任意テンポから変換 (録音BPM指定)"]
                     onActivated: function (idx) {
                         root.syncBridge.scaleModeIndex = idx;
+                    }
+                }
+
+                Label {
+                    text: "録音時 BPM:"
+                    visible: root.syncBridge.scaleModeIndex === 3
+                }
+
+                TextField {
+                    id: recordedBpmField
+
+                    Layout.preferredWidth: 76
+                    enabled: !root.syncBridge.busy
+                    placeholderText: "120.0"
+                    selectByMouse: true
+                    text: root.syncBridge.recordedBpm.toFixed(1)
+                    visible: root.syncBridge.scaleModeIndex === 3
+                    validator: DoubleValidator {
+                        bottom: 20.0
+                        decimals: 2
+                        top: 400.0
+                    }
+                    onEditingFinished: {
+                        const v = parseFloat(recordedBpmField.text);
+                        if (!isNaN(v)) {
+                            root.syncBridge.recordedBpm = v;
+                        }
                     }
                 }
 

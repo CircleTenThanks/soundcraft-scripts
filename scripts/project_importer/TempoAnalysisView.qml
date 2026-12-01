@@ -25,25 +25,39 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        title: "FLAC 読み込み & ズーム"
+        title: "対象オーディオトラック読み込み & ズーム"
 
         RowLayout {
             anchors.fill: parent
-            spacing: 10
-
-            Button {
-                enabled: !root.tempoBridge.busy && root.bridge && root.bridge.flacPath.length > 0
-                highlighted: true
-                text: root.tempoBridge.busy ? "解析中..." : "FLAC からテンポ解析"
-                onClicked: root.tempoBridge.analyzeFlac()
-            }
+            spacing: 8
 
             Label {
+                text: "対象トラック:"
+            }
+
+            ComboBox {
+                id: audioTrackCombo
+
                 Layout.fillWidth: true
-                color: "#666666"
-                elide: Text.ElideMiddle
-                font.pixelSize: 12
-                text: (root.bridge && root.bridge.flacPath.length > 0) ? ("対象: " + root.bridge.flacPath) : "先に「素材インポート」タブで FLAC を選択してください"
+                currentIndex: root.tempoBridge.selectedAudioTrackIndex
+                enabled: !root.tempoBridge.busy
+                model: root.tempoBridge.audioTrackLabels
+                onActivated: function (index) {
+                    root.tempoBridge.selectedAudioTrackIndex = index;
+                }
+            }
+
+            Button {
+                enabled: !root.tempoBridge.busy
+                text: "トラック一覧を更新"
+                onClicked: root.tempoBridge.refreshTracks()
+            }
+
+            Button {
+                enabled: !root.tempoBridge.busy
+                highlighted: true
+                text: root.tempoBridge.busy ? "解析中..." : "テンポ解析"
+                onClicked: root.tempoBridge.analyzeFlac()
             }
 
             Label {
@@ -54,7 +68,7 @@ ColumnLayout {
             Slider {
                 id: zoomSlider
 
-                Layout.preferredWidth: 140
+                Layout.preferredWidth: 120
                 from: 1.0
                 to: 80.0
                 value: 1.0

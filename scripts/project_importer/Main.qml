@@ -28,13 +28,22 @@ ApplicationWindow {
             id: tabBar
 
             Layout.fillWidth: true
+            onCurrentIndexChanged: {
+                if (tabBar.currentIndex === 1) {
+                    window.tempoBridge.refreshTracks();
+                } else if (tabBar.currentIndex === 2) {
+                    window.syncBridge.refreshTracks();
+                } else if (tabBar.currentIndex === 3) {
+                    window.splitBridge.refreshTracks();
+                }
+            }
 
             TabButton {
                 text: "素材インポート"
             }
 
             TabButton {
-                text: "FLAC テンポ解析・拍調整"
+                text: "音声テンポ解析・拍調整"
             }
 
             TabButton {
@@ -90,186 +99,140 @@ ApplicationWindow {
                 }
 
                 GroupBox {
+                    Layout.fillHeight: true
                     Layout.fillWidth: true
-                    title: "素材ファイル・トラック名指定"
+                    title: "素材ファイル・トラック名指定（音声 / MIDI / 動画対応）"
 
                     ColumnLayout {
                         anchors.fill: parent
                         spacing: 8
 
-                        FilePickerRow {
-                            id: flacRow
-
+                        ScrollView {
+                            Layout.fillHeight: true
                             Layout.fillWidth: true
-                            dialogTitle: "FLAC 音声ファイルを選択"
-                            enabled: !window.bridge.busy
-                            label: "FLAC (音声):"
-                            nameFilters: ["FLAC files (*.flac)", "Audio files (*.flac *.wav *.aiff)", "All files (*)"]
-                            path: window.bridge.flacPath
-                            onPathSelected: function (newPath) {
-                                window.bridge.flacPath = newPath;
+                            clip: true
+
+                            ColumnLayout {
+                                spacing: 10
+                                width: parent.width
+
+                                Repeater {
+                                    model: window.bridge.mediaItems
+
+                                    delegate: ColumnLayout {
+                                        id: mediaRow
+
+                                        required property int index
+                                        required property var modelData
+
+                                        Layout.fillWidth: true
+                                        spacing: 4
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            FilePickerRow {
+                                                Layout.fillWidth: true
+                                                dialogTitle: "メディアファイルを選択 (音声 / MIDI / 動画)"
+                                                enabled: !window.bridge.busy
+                                                label: "素材 " + (mediaRow.index + 1) + ":"
+                                                nameFilters: ["Supported Media (*.flac *.wav *.aiff *.aif *.mp3 *.ogg *.m4a *.aac *.opus *.mid *.midi *.mp4 *.mov *.mkv *.avi *.webm)", "Audio files (*.flac *.wav *.aiff *.aif *.mp3 *.ogg *.m4a *.aac *.opus)", "MIDI files (*.mid *.midi)", "Video files (*.mp4 *.mov *.mkv *.avi *.webm)", "All files (*)"]
+                                                path: mediaRow.modelData.path
+                                                onPathSelected: function (newPath) {
+                                                    window.bridge.setMediaPath(mediaRow.index, newPath);
+                                                }
+                                            }
+
+                                            Label {
+                                                Layout.preferredWidth: 72
+                                                color: mediaRow.modelData.kind === "unknown" ? "#c62828" : "#444444"
+                                                font.pixelSize: 12
+                                                horizontalAlignment: Text.AlignHCenter
+                                                text: "[" + mediaRow.modelData.kindLabel + "]"
+                                            }
+
+                                            Button {
+                                                Layout.preferredWidth: 34
+                                                enabled: !window.bridge.busy
+                                                text: "-"
+                                                ToolTip.text: window.bridge.mediaItems.length > 1 ? "この行を削除" : "パスをクリア"
+                                                ToolTip.visible: hovered
+                                                onClicked: window.bridge.removeMediaRow(mediaRow.index)
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            visible: mediaRow.modelData.summaryText.length > 0 || mediaRow.modelData.trackItems.length > 0
+
+                                            Item {
+                                                Layout.preferredWidth: 128
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 4
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    color: mediaRow.modelData.kind === "unknown" ? "#c62828" : "#666666"
+                                                    font.pixelSize: 12
+                                                    text: mediaRow.modelData.summaryText
+                                                    visible: mediaRow.modelData.summaryText.length > 0
+                                                    wrapMode: Text.WordWrap
+                                                }
+
+                                                Repeater {
+                                                    model: mediaRow.modelData.trackItems
+
+                                                    delegate: RowLayout {
+                                                        id: trackNameRow
+
+                                                        required property int index
+                                                        required property var modelData
+
+                                                        Layout.fillWidth: true
+                                                        spacing: 8
+
+                                                        Label {
+                                                            Layout.preferredWidth: 180
+                                                            color: "#555555"
+                                                            elide: Text.ElideRight
+                                                            font.pixelSize: 12
+                                                            text: trackNameRow.modelData.originalName + " →"
+                                                        }
+
+                                                        TextField {
+                                                            id: editedTrackNameField
+
+                                                            Layout.fillWidth: true
+                                                            enabled: !window.bridge.busy
+                                                            placeholderText: "反映後のトラック名"
+                                                            selectByMouse: true
+                                                            text: trackNameRow.modelData.editedName
+                                                            onTextEdited: window.bridge.setMediaTrackName(mediaRow.index, trackNameRow.index, editedTrackNameField.text)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
                         RowLayout {
                             Layout.fillWidth: true
-                            visible: window.bridge.flacPath.length > 0
 
-                            Item {
-                                Layout.preferredWidth: 128
-                            }
-
-                            Label {
-                                color: "#666666"
-                                font.pixelSize: 12
-                                text: "反映トラック名:"
-                            }
-
-                            TextField {
-                                id: audioNameField
-
-                                Layout.fillWidth: true
+                            Button {
                                 enabled: !window.bridge.busy
-                                placeholderText: "オーディオトラック名"
-                                selectByMouse: true
-                                text: window.bridge.audioTrackName
-                                onTextEdited: window.bridge.audioTrackName = audioNameField.text
+                                text: "+ 素材を追加"
+                                onClicked: window.bridge.addMediaRow()
                             }
-                        }
-
-                        FilePickerRow {
-                            id: sketchMidiRow
-
-                            Layout.fillWidth: true
-                            dialogTitle: "スケッチ用 MIDI ファイルを選択"
-                            enabled: !window.bridge.busy
-                            label: "スケッチ MIDI:"
-                            nameFilters: ["MIDI files (*.mid *.midi)", "All files (*)"]
-                            path: window.bridge.sketchMidiPath
-                            onPathSelected: function (newPath) {
-                                window.bridge.sketchMidiPath = newPath;
-                            }
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
 
                             Item {
-                                Layout.preferredWidth: 128
-                            }
-
-                            ColumnLayout {
                                 Layout.fillWidth: true
-                                spacing: 4
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    color: "#666666"
-                                    font.pixelSize: 12
-                                    text: window.bridge.sketchTracksText
-                                    wrapMode: Text.WordWrap
-                                }
-
-                                Repeater {
-                                    model: window.bridge.sketchTrackItems
-
-                                    delegate: RowLayout {
-                                        id: sketchDelegate
-
-                                        required property int index
-                                        required property var modelData
-
-                                        Layout.fillWidth: true
-                                        spacing: 8
-
-                                        Label {
-                                            Layout.preferredWidth: 180
-                                            color: "#555555"
-                                            elide: Text.ElideRight
-                                            font.pixelSize: 12
-                                            text: sketchDelegate.modelData.originalName + " (" + sketchDelegate.modelData.noteCount + " notes) →"
-                                        }
-
-                                        TextField {
-                                            id: sketchNameField
-
-                                            Layout.fillWidth: true
-                                            enabled: !window.bridge.busy
-                                            placeholderText: "反映後のトラック名"
-                                            selectByMouse: true
-                                            text: sketchDelegate.modelData.editedName
-                                            onTextEdited: window.bridge.setSketchTrackName(sketchDelegate.index, sketchNameField.text)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        FilePickerRow {
-                            id: arrangeMidiRow
-
-                            Layout.fillWidth: true
-                            dialogTitle: "アレンジ用 MIDI ファイルを選択"
-                            enabled: !window.bridge.busy
-                            label: "アレンジ MIDI:"
-                            nameFilters: ["MIDI files (*.mid *.midi)", "All files (*)"]
-                            path: window.bridge.arrangeMidiPath
-                            onPathSelected: function (newPath) {
-                                window.bridge.arrangeMidiPath = newPath;
-                            }
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-
-                            Item {
-                                Layout.preferredWidth: 128
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 4
-
-                                Label {
-                                    Layout.fillWidth: true
-                                    color: "#666666"
-                                    font.pixelSize: 12
-                                    text: window.bridge.arrangeTracksText
-                                    wrapMode: Text.WordWrap
-                                }
-
-                                Repeater {
-                                    model: window.bridge.arrangeTrackItems
-
-                                    delegate: RowLayout {
-                                        id: arrangeDelegate
-
-                                        required property int index
-                                        required property var modelData
-
-                                        Layout.fillWidth: true
-                                        spacing: 8
-
-                                        Label {
-                                            Layout.preferredWidth: 180
-                                            color: "#555555"
-                                            elide: Text.ElideRight
-                                            font.pixelSize: 12
-                                            text: arrangeDelegate.modelData.originalName + " (" + arrangeDelegate.modelData.noteCount + " notes) →"
-                                        }
-
-                                        TextField {
-                                            id: arrangeNameField
-
-                                            Layout.fillWidth: true
-                                            enabled: !window.bridge.busy
-                                            placeholderText: "反映後のトラック名"
-                                            selectByMouse: true
-                                            text: arrangeDelegate.modelData.editedName
-                                            onTextEdited: window.bridge.setArrangeTrackName(arrangeDelegate.index, arrangeNameField.text)
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -321,7 +284,7 @@ ApplicationWindow {
                             spacing: 12
 
                             Label {
-                                text: "初期音量 - FLAC (dB):"
+                                text: "初期音量 - 音声 (dB):"
                             }
 
                             SpinBox {

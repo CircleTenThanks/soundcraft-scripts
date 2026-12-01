@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from scripts.common.soundcraft_client import SoundCraftClient
+from scripts.project_importer.logic import assign_unique_track_colors
 from scripts.project_importer.track_sync import (
     TICKS_PER_QUARTER,
     _parse_tempo_events,
@@ -571,15 +572,18 @@ def apply_hand_split_to_soundcraft(
     if client.ensure_connected():
         log(f"SoundCraft を起動しました (port={client.port})")
 
-    rh_res = client.execute("track.duplicate", {"tracks": [plan.source_track_id]})
+    # track.duplicate は複製元の直後へ挿入するため、先に LH・次に RH の順で複製して
+    # タイムライン上で上から「右手 (RH) → 左手 (LH)」の順に並ぶようにする
     lh_res = client.execute("track.duplicate", {"tracks": [plan.source_track_id]})
-    rh_tid = int(rh_res["tracks"][0])
+    rh_res = client.execute("track.duplicate", {"tracks": [plan.source_track_id]})
     lh_tid = int(lh_res["tracks"][0])
+    rh_tid = int(rh_res["tracks"][0])
 
     rh_name = rh_track_name.strip() or f"{plan.source_track_name} (RH)"
     lh_name = lh_track_name.strip() or f"{plan.source_track_name} (LH)"
     client.execute("track.rename", {"track": rh_tid, "name": rh_name})
     client.execute("track.rename", {"track": lh_tid, "name": lh_name})
+    assign_unique_track_colors(client, [rh_tid, lh_tid], log_cb=log)
     log(f"トラック複製・作成完了: RH={rh_name}(id:{rh_tid}), LH={lh_name}(id:{lh_tid})")
 
     rh_tr = client.track_inspect(rh_tid)

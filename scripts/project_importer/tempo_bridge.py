@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
@@ -17,11 +18,14 @@ from scripts.project_importer.tempo_analyzer import (
     detect_segment_average_bpm,
     rebuild_grid_from_markers,
 )
+from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track
 
 
 class TempoAnalysisBridge(QObject):
-    """FLAC テンポ解析・テンポトラック・1拍目ベース調整 UI を管理するブリッジ。"""
+    """音声テンポ解析・テンポトラック・1拍目ベース調整 UI を管理するブリッジ。"""
 
+    tracksChanged = Signal()
+    selectedAudioTrackChanged = Signal()
     analysisChanged = Signal()
     markersChanged = Signal()
     selectedMarkerChanged = Signal()
@@ -30,6 +34,7 @@ class TempoAnalysisBridge(QObject):
     volumeChanged = Signal()
     busyChanged = Signal()
 
+    _tracksLoaded = Signal(list)
     _analysisDone = Signal(object, str)
     _applyFinished = Signal()
 
@@ -44,6 +49,10 @@ class TempoAnalysisBridge(QObject):
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._get_flac = get_flac_callback
+
+        self._audio_tracks: list[dict[str, Any]] = []
+        self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
+        self._selected_audio_track_index = 0
 
         self._duration_sec = 0.0
         self._waveform_peaks: list[float] = []
@@ -75,8 +84,35 @@ class TempoAnalysisBridge(QObject):
         self._player.set_music_volume(self._music_volume, self._music_muted)
         self._player.set_click_volume(self._click_volume, self._click_muted)
 
+        self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._applyFinished.connect(self._on_apply_finished)
+
+    @Slot(list)
+    def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
+        prev_tid: int | None = None
+        if 0 <= self._selected_audio_track_index < len(self._audio_tracks):
+            prev_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
+
+        self._audio_tracks = tracks
+        if tracks:
+            self._audio_track_labels = [f"{t['name']} (id:{t['id']})" for t in tracks]
+            keep_idx = (
+                next((i for i, t in enumerate(tracks) if int(t["id"]) == prev_tid), 0)
+                if prev_tid is not None
+                else 0
+            )
+            self._selected_audio_track_index = keep_idx
+        else:
+            fallback_flac = str(self._get_flac()).strip()
+            if fallback_flac:
+                self._audio_track_labels = [f"[ローカル] {Path(fallback_flac).name}"]
+            else:
+                self._audio_track_labels = ["(オーディオトラックなし)"]
+            self._selected_audio_track_index = 0
+        self.tracksChanged.emit()
+        self.selectedAudioTrackChanged.emit()
+        self._log_cb(f"テンポ解析タブ用オーディオトラック一覧を取得しました（{len(tracks)} 件）。")
 
     @Slot(float)
     def _on_player_pos(self, sec: float) -> None:
@@ -169,6 +205,20 @@ class TempoAnalysisBridge(QObject):
     @Property("QVariantList", notify=analysisChanged)
     def beatTimes(self) -> list[float]:
         return self._beat_times
+
+    @Property("QStringList", notify=tracksChanged)
+    def audioTrackLabels(self) -> list[str]:
+        return self._audio_track_labels
+
+    @Property(int, notify=selectedAudioTrackChanged)
+    def selectedAudioTrackIndex(self) -> int:
+        return self._selected_audio_track_index
+
+    @selectedAudioTrackIndex.setter
+    def selectedAudioTrackIndex(self, value: int) -> None:
+        if 0 <= value < len(self._audio_track_labels) and self._selected_audio_track_index != value:
+            self._selected_audio_track_index = value
+            self.selectedAudioTrackChanged.emit()
 
     @Property(int, notify=timeSignatureChanged)
     def timeSignatureNumerator(self) -> int:
@@ -317,27 +367,101 @@ class TempoAnalysisBridge(QObject):
         self._rebuild_grid()
 
     @Slot()
-    def analyzeFlac(self) -> None:
-        """FLAC ファイルを読み込んで波形・初期ビート・基準テンポを解析する。"""
+    def refreshTracks(self) -> None:
+        """SoundCraft から現在のセッションのオーディオトラック一覧を取得する。"""
         if self._busy:
             return
-        flac_path = str(self._get_flac()).strip()
-        if not flac_path:
-            self._log_cb("エラー: 先に「素材インポート」タブで FLAC を選択してください。")
+        port = int(self._get_port())
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                if not client.is_connected():
+                    self._log_cb("SoundCraft が未起動のため起動します...")
+                    client.launch()
+                session = client.session_inspect("summary")
+                audio_tracks = [
+                    {
+                        "id": int(t["id"]),
+                        "name": str(t.get("name", f"Track {t['id']}")),
+                        "kind": str(t.get("kind", "")),
+                    }
+                    for t in session.get("tracks", [])
+                    if "id" in t and t.get("kind") == "audio"
+                ]
+                self._tracksLoaded.emit(audio_tracks)
+            except (SoundCraftError, OSError) as exc:
+                self._log_cb(f"オーディオトラック一覧の取得に失敗しました: {exc}")
+                self._tracksLoaded.emit([])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def analyzeFlac(self) -> None:
+        """選択中のオーディオトラック（またはローカル音声ファイル）からテンポ・波形を解析する。"""
+        if self._busy:
+            return
+
+        selected_track = (
+            self._audio_tracks[self._selected_audio_track_index]
+            if 0 <= self._selected_audio_track_index < len(self._audio_tracks)
+            else None
+        )
+        fallback_path = str(self._get_flac()).strip()
+        if selected_track is None and not fallback_path:
+            self._log_cb(
+                "エラー: 解析対象のオーディオトラックがないため、"
+                "先に素材を取り込むか「トラック一覧を更新」してください。"
+            )
             return
 
         self._player.stop()
         self._busy = True
         self.busyChanged.emit()
-        self._log_cb(f"FLAC テンポ解析を開始します: {flac_path}")
+        port = int(self._get_port())
 
         def worker() -> None:
+            target_path = fallback_path
             try:
-                res = analyze_flac_tempo(flac_path)
-                self._analysisDone.emit(res, flac_path)
+                if selected_track is not None:
+                    tid = int(selected_track["id"])
+                    tname = str(selected_track["name"])
+                    self._log_cb(f"オーディオトラック「{tname}」(id:{tid}) の音声を準備中...")
+                    client = SoundCraftClient(port=port)
+                    client.ensure_connected()
+                    session = client.session_inspect("full")
+                    tracks = {int(t["id"]): t for t in session.get("tracks", []) if "id" in t}
+                    sources = {int(s["id"]): s for s in session.get("sources", []) if "id" in s}
+                    tr = tracks.get(tid)
+                    resolved: Path | None = None
+                    if tr is not None:
+                        clips = tr.get("clips", [])
+                        if (
+                            len(clips) == 1
+                            and int(clips[0].get("start", 0)) == 0
+                            and int(clips[0].get("offset", 0)) == 0
+                        ):
+                            src_id = clips[0].get("source")
+                            if src_id is not None and int(src_id) in sources:
+                                cand = Path(str(sources[int(src_id)]["path"]))
+                                if cand.is_file():
+                                    resolved = cand
+                    if resolved is None:
+                        resolved = _bounce_single_track(
+                            client,
+                            tid,
+                            WORK_DIR / f"tempo_track_{tid}.wav",
+                            session,
+                            log_cb=self._log_cb,
+                        )
+                    target_path = str(resolved)
+
+                self._log_cb(f"音声テンポ解析を開始します: {target_path}")
+                res = analyze_flac_tempo(target_path)
+                self._analysisDone.emit(res, target_path)
             except Exception as exc:
                 self._log_cb(f"テンポ解析エラー: {exc}")
-                self._analysisDone.emit(None, flac_path)
+                self._analysisDone.emit(None, target_path)
 
         threading.Thread(target=worker, daemon=True).start()
 
