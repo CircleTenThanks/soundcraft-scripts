@@ -108,6 +108,7 @@ ColumnLayout {
                 canDeleteMarker: root.tempoBridge.canDeleteSelectedMarker
                 durationSec: root.tempoBridge.durationSec
                 playheadSec: root.tempoBridge.playheadSec
+                playing: root.tempoBridge.playing
                 selectedMarkerIndex: root.tempoBridge.selectedMarkerIndex
                 tempoMarkers: root.tempoBridge.tempoMarkers
                 timeSignatureText: root.tempoBridge.timeSignatureText
@@ -158,7 +159,11 @@ ColumnLayout {
                 placeholderText: "120.00"
                 selectByMouse: true
                 text: root.tempoBridge.selectedMarkerBpmText
-                onEditingFinished: root.tempoBridge.setSelectedMarkerBpm(markerBpmField.text)
+                onEditingFinished: {
+                    root.tempoBridge.setSelectedMarkerBpm(markerBpmField.text);
+                    markerBpmField.focus = false;
+                    root.forceActiveFocus();
+                }
             }
 
             Button {

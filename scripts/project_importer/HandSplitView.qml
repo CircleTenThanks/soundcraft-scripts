@@ -306,12 +306,14 @@ ColumnLayout {
                     }
                 }
 
-                ScrollView {
+                TimelineScrollView {
                     id: pianoScroll
 
                     Layout.fillHeight: true
                     Layout.fillWidth: true
-                    clip: true
+                    autoFollow: false
+                    durationSec: root.splitBridge.durationSec
+                    playheadSec: root.splitBridge.playheadSec
 
                     Column {
                         id: splitTimelineCol

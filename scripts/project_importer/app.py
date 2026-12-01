@@ -10,6 +10,7 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.qml_host import run_qml_app
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.project_importer.chord_bridge import ChordAnalysisBridge
 from scripts.project_importer.logic import (
     InstrumentPlugin,
     MediaImportSpec,
@@ -513,6 +514,11 @@ def main() -> int:
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
     )
+    chord_bridge = ChordAnalysisBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        get_flac_callback=lambda: bridge.flacPath,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
@@ -522,6 +528,7 @@ def main() -> int:
             "tempoBridge": tempo_bridge,
             "syncBridge": sync_bridge,
             "splitBridge": split_bridge,
+            "chordBridge": chord_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

@@ -8,6 +8,7 @@ ApplicationWindow {
     id: window
 
     required property var bridge
+    required property var chordBridge
     required property var splitBridge
     required property var syncBridge
     required property var tempoBridge
@@ -35,6 +36,8 @@ ApplicationWindow {
                     window.syncBridge.refreshTracks();
                 } else if (tabBar.currentIndex === 3) {
                     window.splitBridge.refreshTracks();
+                } else if (tabBar.currentIndex === 4) {
+                    window.chordBridge.refreshTracks();
                 }
             }
 
@@ -52,6 +55,10 @@ ApplicationWindow {
 
             TabButton {
                 text: "左右手分離"
+            }
+
+            TabButton {
+                text: "コード検出＆編集"
             }
         }
 
@@ -410,6 +417,10 @@ ApplicationWindow {
 
             HandSplitView {
                 splitBridge: window.splitBridge
+            }
+
+            ChordAnalysisView {
+                chordBridge: window.chordBridge
             }
         }
 

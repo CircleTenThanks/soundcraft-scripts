@@ -4,6 +4,8 @@ import QtQuick
 Canvas {
     id: rulerCanvas
 
+    property var beatTimes: []
+    property int beatsPerBar: 4
     property real durationSec: 0.0
     property real maxZoom: 80.0
     property real minZoom: 1.0
@@ -15,6 +17,8 @@ Canvas {
 
     height: 28
 
+    onBeatTimesChanged: requestPaint()
+    onBeatsPerBarChanged: requestPaint()
     onDurationSecChanged: requestPaint()
     onPlayheadSecChanged: requestPaint()
     onWidthChanged: requestPaint()
@@ -37,30 +41,78 @@ Canvas {
         ctx.stroke();
 
         if (rulerCanvas.durationSec > 0) {
-            const approxTicks = Math.max(4, Math.floor(w / 100));
-            const rawStep = rulerCanvas.durationSec / approxTicks;
-            const niceSteps = [1, 2, 5, 10, 15, 30, 60];
-            let stepSec = 60;
-            for (let s = 0; s < niceSteps.length; s++) {
-                if (niceSteps[s] >= rawStep) {
-                    stepSec = niceSteps[s];
-                    break;
+            const hasBeats = rulerCanvas.beatTimes && rulerCanvas.beatTimes.length > 0;
+            if (hasBeats) {
+                const beats = rulerCanvas.beatTimes;
+                const bpb = Math.max(1, rulerCanvas.beatsPerBar);
+                const totalBars = Math.max(1, Math.ceil(beats.length / bpb));
+                const avgBarPx = w / totalBars;
+                const niceBarSteps = [1, 2, 4, 8, 16, 32];
+                let barStep = 32;
+                for (let s = 0; s < niceBarSteps.length; s++) {
+                    if (avgBarPx * niceBarSteps[s] >= 36) {
+                        barStep = niceBarSteps[s];
+                        break;
+                    }
                 }
-            }
+                const avgBeatPx = avgBarPx / bpb;
+                const showBeats = avgBeatPx >= 26;
 
-            ctx.fillStyle = "#c8c8d0";
-            ctx.font = "10px sans-serif";
-            ctx.strokeStyle = "#5a5a66";
-            for (let t = 0; t <= rulerCanvas.durationSec; t += stepSec) {
-                const x = (t / rulerCanvas.durationSec) * w;
-                ctx.beginPath();
-                ctx.moveTo(x, h - 8);
-                ctx.lineTo(x, h);
-                ctx.stroke();
+                ctx.font = "10px sans-serif";
+                for (let i = 0; i < beats.length; i++) {
+                    const x = (beats[i] / rulerCanvas.durationSec) * w;
+                    const barIdx = Math.floor(i / bpb);
+                    const beatInBar = i % bpb;
+                    if (beatInBar === 0) {
+                        ctx.strokeStyle = "#7a7a88";
+                        ctx.beginPath();
+                        ctx.moveTo(x, h - 12);
+                        ctx.lineTo(x, h);
+                        ctx.stroke();
 
-                const m = Math.floor(t / 60);
-                const sec = Math.floor(t % 60).toString().padStart(2, "0");
-                ctx.fillText(m + ":" + sec, x + 3, 14);
+                        if (barIdx % barStep === 0) {
+                            ctx.fillStyle = "#e0e0e8";
+                            ctx.fillText((barIdx + 1) + ".1", x + 3, 14);
+                        }
+                    } else if (showBeats) {
+                        ctx.strokeStyle = "#4d4d58";
+                        ctx.beginPath();
+                        ctx.moveTo(x, h - 6);
+                        ctx.lineTo(x, h);
+                        ctx.stroke();
+
+                        if (avgBeatPx >= 38) {
+                            ctx.fillStyle = "#9a9aa6";
+                            ctx.fillText((barIdx + 1) + "." + (beatInBar + 1), x + 2, 14);
+                        }
+                    }
+                }
+            } else {
+                const approxTicks = Math.max(4, Math.floor(w / 100));
+                const rawStep = rulerCanvas.durationSec / approxTicks;
+                const niceSteps = [1, 2, 5, 10, 15, 30, 60];
+                let stepSec = 60;
+                for (let s = 0; s < niceSteps.length; s++) {
+                    if (niceSteps[s] >= rawStep) {
+                        stepSec = niceSteps[s];
+                        break;
+                    }
+                }
+
+                ctx.fillStyle = "#c8c8d0";
+                ctx.font = "10px sans-serif";
+                ctx.strokeStyle = "#5a5a66";
+                for (let t = 0; t <= rulerCanvas.durationSec; t += stepSec) {
+                    const x = (t / rulerCanvas.durationSec) * w;
+                    ctx.beginPath();
+                    ctx.moveTo(x, h - 8);
+                    ctx.lineTo(x, h);
+                    ctx.stroke();
+
+                    const m = Math.floor(t / 60);
+                    const sec = Math.floor(t % 60).toString().padStart(2, "0");
+                    ctx.fillText(m + ":" + sec, x + 3, 14);
+                }
             }
 
             const px = (rulerCanvas.playheadSec / rulerCanvas.durationSec) * w;
@@ -102,6 +154,7 @@ Canvas {
         }
 
         onPressed: function (mouse) {
+            rulerCanvas.forceActiveFocus();
             rulerMouse.dragStartY = mapToItem(null, mouse.x, mouse.y).y;
             rulerMouse.dragStartZoom = rulerCanvas.zoomFactor;
             rulerMouse.moved = false;

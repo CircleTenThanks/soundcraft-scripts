@@ -1,0 +1,1089 @@
+"""ビート同期クロマ解析＋ビタビ平滑化によるコード検出・候補ランキングモジュール。"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import librosa
+import numpy as np
+
+from scripts.project_importer.tempo_analyzer import _extract_waveform_peaks
+from scripts.project_importer.track_sync import _beats_to_sample
+
+NOTE_NAMES_SHARP = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+NOTE_NAMES_FLAT = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+NOTE_TO_PC: dict[str, int] = {
+    "C": 0,
+    "B#": 0,
+    "C#": 1,
+    "Db": 1,
+    "D": 2,
+    "D#": 3,
+    "Eb": 3,
+    "E": 4,
+    "Fb": 4,
+    "F": 5,
+    "E#": 5,
+    "F#": 6,
+    "Gb": 6,
+    "G": 7,
+    "G#": 8,
+    "Ab": 8,
+    "A": 9,
+    "A#": 10,
+    "Bb": 10,
+    "B": 11,
+    "Cb": 11,
+}
+
+# シャープ系表記を使う調 (Major root_pc / Minor root_pc)
+_SHARP_MAJOR_ROOTS = {0, 7, 2, 9, 4, 11, 6, 1}
+_SHARP_MINOR_ROOTS = {9, 4, 11, 6, 1, 8, 3}
+
+
+def _use_sharps_for_key(key_root: int, key_mode: str) -> bool:
+    if key_mode == "minor":
+        return key_root in _SHARP_MINOR_ROOTS
+    return key_root in _SHARP_MAJOR_ROOTS
+
+
+def _pc_name(pc: int, use_sharps: bool = True) -> str:
+    names = NOTE_NAMES_SHARP if use_sharps else NOTE_NAMES_FLAT
+    return names[pc % 12]
+
+
+# コードクオリティ定義: (suffix, intervals_from_root, weights, complexity_penalty)
+CHORD_TEMPLATES: list[tuple[str, tuple[int, ...], tuple[float, ...], float]] = [
+    ("", (0, 4, 7), (1.0, 0.85, 0.9), 0.0),
+    ("m", (0, 3, 7), (1.0, 0.85, 0.9), 0.0),
+    ("7", (0, 4, 7, 10), (1.0, 0.8, 0.8, 0.72), 0.025),
+    ("maj7", (0, 4, 7, 11), (1.0, 0.8, 0.8, 0.72), 0.025),
+    ("m7", (0, 3, 7, 10), (1.0, 0.8, 0.8, 0.72), 0.025),
+    ("m7b5", (0, 3, 6, 10), (1.0, 0.8, 0.78, 0.72), 0.03),
+    ("sus4", (0, 5, 7), (1.0, 0.8, 0.88), 0.025),
+    ("dim", (0, 3, 6), (1.0, 0.85, 0.85), 0.05),
+    ("6", (0, 4, 7, 9), (1.0, 0.8, 0.78, 0.65), 0.055),
+    ("m6", (0, 3, 7, 9), (1.0, 0.8, 0.78, 0.65), 0.055),
+    ("aug", (0, 4, 8), (1.0, 0.85, 0.85), 0.06),
+    ("add9", (0, 2, 4, 7), (1.0, 0.65, 0.82, 0.85), 0.055),
+]
+
+# Krumhansl-Schmuckler キープロファイル
+MAJOR_PROFILE = np.array(
+    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+    dtype=np.float32,
+)
+MINOR_PROFILE = np.array(
+    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
+    dtype=np.float32,
+)
+
+
+@dataclass(frozen=True)
+class ChordCandidate:
+    """コード候補（名前・スコア・カテゴリ）。"""
+
+    chord: str
+    score: float
+    category: str  # "detected" | "proximity" | "circle_of_fifths" | "cadence"
+
+
+@dataclass
+class ChordSegment:
+    """タイムライン上の 1 つのコード区間。"""
+
+    start_sec: float
+    end_sec: float
+    start_beat: int
+    end_beat: int
+    chord: str
+    confidence: float
+    original_chord: str = ""
+    predicted_by_edit: bool = False
+    was_split: bool = False
+    was_merged: bool = False
+    original_span_beats: int = 0
+    merged_from_originals: list[str] = field(default_factory=list)
+    detected_candidates: list[ChordCandidate] = field(default_factory=list)
+    proximity_candidates: list[ChordCandidate] = field(default_factory=list)
+    cof_candidates: list[ChordCandidate] = field(default_factory=list)
+    cadence_candidates: list[ChordCandidate] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.original_chord:
+            self.original_chord = self.chord
+        if self.original_span_beats <= 0:
+            self.original_span_beats = max(1, self.end_beat - self.start_beat)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_sec": round(self.start_sec, 4),
+            "end_sec": round(self.end_sec, 4),
+            "start_beat": self.start_beat,
+            "end_beat": self.end_beat,
+            "chord": self.chord,
+            "original_chord": self.original_chord,
+            "predicted_by_edit": self.predicted_by_edit,
+            "confidence": round(self.confidence, 4),
+            "detected_candidates": [asdict(c) for c in self.detected_candidates],
+            "proximity_candidates": [asdict(c) for c in self.proximity_candidates],
+            "cof_candidates": [asdict(c) for c in self.cof_candidates],
+            "cadence_candidates": [asdict(c) for c in self.cadence_candidates],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ChordSegment:
+        def _cands(key: str) -> list[ChordCandidate]:
+            return [ChordCandidate(**c) for c in data.get(key, [])]
+
+        chord_val = str(data["chord"])
+        return cls(
+            start_sec=float(data["start_sec"]),
+            end_sec=float(data["end_sec"]),
+            start_beat=int(data.get("start_beat", 0)),
+            end_beat=int(data.get("end_beat", 0)),
+            chord=chord_val,
+            original_chord=str(data.get("original_chord") or chord_val),
+            predicted_by_edit=bool(data.get("predicted_by_edit", False)),
+            confidence=float(data.get("confidence", 1.0)),
+            detected_candidates=_cands("detected_candidates"),
+            proximity_candidates=_cands("proximity_candidates"),
+            cof_candidates=_cands("cof_candidates"),
+            cadence_candidates=_cands("cadence_candidates"),
+        )
+
+
+@dataclass
+class ChordAnalysisResult:
+    """コード検出結果全体。"""
+
+    audio_path: str
+    duration_sec: float
+    key_name: str
+    key_root_pc: int
+    key_mode: str  # "major" | "minor"
+    bpm: float
+    beats_per_bar: int
+    beat_times: list[float]
+    waveform_peaks: list[float]
+    segments: list[ChordSegment]
+    edited_until_index: int = -1
+    beat_top_scores: list[dict[str, float]] = field(default_factory=list)
+
+    def save_json(self, path: str | Path) -> Path:
+        out = Path(path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "audio_path": self.audio_path,
+            "duration_sec": round(self.duration_sec, 4),
+            "key_name": self.key_name,
+            "key_root_pc": self.key_root_pc,
+            "key_mode": self.key_mode,
+            "bpm": round(self.bpm, 3),
+            "beats_per_bar": self.beats_per_bar,
+            "edited_until_index": self.edited_until_index,
+            "beat_times": [round(t, 4) for t in self.beat_times],
+            "segments": [s.to_dict() for s in self.segments],
+        }
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
+
+
+def parse_chord_full(chord_name: str) -> tuple[int, str, int | None]:
+    """コード名（例: 'F#/A#', 'Emin7', 'Cmaj7'）を (root_pc, suffix, bass_pc) に分解する。"""
+    text = chord_name.strip()
+    if not text:
+        return 0, "", None
+
+    bass_pc: int | None = None
+    if "/" in text:
+        upper, bass_part = text.split("/", 1)
+        text = upper.strip()
+        bass_str = bass_part.strip()
+        if len(bass_str) >= 2 and bass_str[1] in {"#", "b"}:
+            bass_pc = NOTE_TO_PC.get(bass_str[:2])
+        elif bass_str:
+            bass_pc = NOTE_TO_PC.get(bass_str[:1])
+
+    if len(text) >= 2 and text[1] in {"#", "b"}:
+        root_str = text[:2]
+        suffix = text[2:]
+    else:
+        root_str = text[:1]
+        suffix = text[1:]
+
+    root_pc = NOTE_TO_PC.get(root_str, 0)
+    alias_map = {
+        "min": "m",
+        "min7": "m7",
+        "min6": "m6",
+        "M7": "maj7",
+        "Δ": "maj7",
+        "Δ7": "maj7",
+        "m7-5": "m7b5",
+    }
+    norm_suffix = alias_map.get(suffix, suffix)
+    return root_pc, norm_suffix, bass_pc
+
+
+def parse_chord_symbol(chord_name: str) -> tuple[int, str]:
+    """コード名を (root_pc, suffix) に分解する。"""
+    root_pc, suffix, _ = parse_chord_full(chord_name)
+    return root_pc, suffix
+
+
+def chord_name_to_midi_pitches(chord_name: str, base_octave: int = 4) -> list[int]:
+    """コード名から試聴・MIDI 生成用のピアノ構成音（オンコード低音対応）を返す。"""
+    root_pc, suffix, bass_pc = parse_chord_full(chord_name)
+    intervals: tuple[int, ...] = (0, 4, 7)
+    for tmpl_suffix, tmpl_intervals, _, _ in CHORD_TEMPLATES:
+        if tmpl_suffix == suffix:
+            intervals = tmpl_intervals
+            break
+
+    lowest_pc = bass_pc if bass_pc is not None else root_pc
+    bass = 12 * base_octave + lowest_pc
+    upper_base = 12 * (base_octave + 1) + root_pc
+    pitches = [bass]
+    for iv in intervals:
+        p = upper_base + iv
+        if p > 84:
+            p -= 12
+        pitches.append(p)
+    return sorted(set(pitches))
+
+
+def _build_chord_vocabulary() -> tuple[
+    list[int], list[str], list[tuple[int, ...]], list[float], np.ndarray
+]:
+    """全テンプレート（12音 × クオリティ）の正規化クロマ行列と複雑度ペナルティを構築する。"""
+    roots: list[int] = []
+    suffixes: list[str] = []
+    intervals_list: list[tuple[int, ...]] = []
+    complexities: list[float] = []
+    vectors: list[np.ndarray] = []
+
+    for root_pc in range(12):
+        for suffix, intervals, weights, penalty in CHORD_TEMPLATES:
+            vec = np.zeros(12, dtype=np.float32)
+            for iv, w in zip(intervals, weights, strict=True):
+                vec[(root_pc + iv) % 12] += w
+            norm = float(np.linalg.norm(vec))
+            if norm > 0:
+                vec /= norm
+            roots.append(root_pc)
+            suffixes.append(suffix)
+            intervals_list.append(intervals)
+            complexities.append(penalty)
+            vectors.append(vec)
+
+    return roots, suffixes, intervals_list, complexities, np.vstack(vectors)
+
+
+(
+    _VOCAB_ROOTS,
+    _VOCAB_SUFFIXES,
+    _VOCAB_INTERVALS,
+    _VOCAB_COMPLEXITIES,
+    _VOCAB_MATRIX,
+) = _build_chord_vocabulary()
+
+
+def _estimate_key(mean_chroma: np.ndarray) -> tuple[str, int, str]:
+    """Krumhansl-Schmuckler プロファイルで全体の調を推定する。"""
+    if float(np.linalg.norm(mean_chroma)) < 1e-8:
+        return "C major", 0, "major"
+
+    best_corr = -2.0
+    best_root = 0
+    best_mode = "major"
+
+    for root in range(12):
+        rolled = np.roll(mean_chroma, -root)
+        maj_corr = float(np.corrcoef(rolled, MAJOR_PROFILE)[0, 1])
+        min_corr = float(np.corrcoef(rolled, MINOR_PROFILE)[0, 1])
+        if not math.isnan(maj_corr) and maj_corr > best_corr:
+            best_corr = maj_corr
+            best_root = root
+            best_mode = "major"
+        if not math.isnan(min_corr) and min_corr > best_corr:
+            best_corr = min_corr
+            best_root = root
+            best_mode = "minor"
+
+    use_sharps = _use_sharps_for_key(best_root, best_mode)
+    return f"{_pc_name(best_root, use_sharps)} {best_mode}", best_root, best_mode
+
+
+def _is_diatonic_chord(root_pc: int, suffix: str, key_root: int, key_mode: str) -> bool:
+    """指定コードが推定キーのダイアトニックコード付近かどうかを判定する。"""
+    rel = (root_pc - key_root) % 12
+    if key_mode == "major":
+        diatonic = {
+            0: {"", "maj7", "6", "add9", "sus4"},
+            2: {"m", "m7"},
+            4: {"m", "m7"},
+            5: {"", "maj7", "6", "add9"},
+            7: {"", "7", "sus4", "6"},
+            9: {"m", "m7", "m6"},
+            11: {"dim", "m7b5"},
+        }
+    else:
+        diatonic = {
+            0: {"m", "m7", "m6", "sus4"},
+            2: {"dim", "m7b5"},
+            3: {"", "maj7", "6"},
+            5: {"m", "m7"},
+            7: {"m", "m7", "", "7"},
+            8: {"", "maj7", "6"},
+            10: {"", "7"},
+        }
+    return suffix in diatonic.get(rel, set())
+
+
+def _is_secondary_dominant(root_pc: int, suffix: str, key_root: int, key_mode: str) -> bool:
+    """推定キーのセカンダリードミナント (V7/ii, V7/iii, V7/IV, V7/V, V7/vi) か判定する。"""
+    if suffix not in {"7", ""}:
+        return False
+    rel = (root_pc - key_root) % 12
+    if key_mode == "major":
+        return rel in {2, 4, 9, 11, 0} and suffix == "7"
+    return rel in {0, 2, 5, 7} and suffix == "7"
+
+
+def _is_in_key_scale(pc: int, key_root: int, key_mode: str) -> bool:
+    """指定ピッチクラスがキーのスケール音（ダイアトニック）か判定する。"""
+    rel = (pc - key_root) % 12
+    if key_mode == "major":
+        return rel in {0, 2, 4, 5, 7, 9, 11}
+    return rel in {0, 2, 3, 5, 7, 8, 10, 11}
+
+
+def _build_proximity_candidates(
+    chord_name: str, key_root: int, key_mode: str
+) -> list[ChordCandidate]:
+    """現在コード・調に対する近親・代理・オンコード候補をスコア付きで生成する。"""
+    use_sharps = _use_sharps_for_key(key_root, key_mode)
+    root_pc, suffix, bass_pc = parse_chord_full(chord_name)
+    is_minor_chord = suffix.startswith("m") and not suffix.startswith("maj")
+    candidates: list[tuple[str, float]] = []
+
+    upper_name = f"{_pc_name(root_pc, use_sharps)}{suffix}"
+    if bass_pc is not None:
+        candidates.append((upper_name, 0.94))
+
+    # オンコード（転回形: 第3音ベース・第5音ベース）
+    third_iv = 3 if is_minor_chord else 4
+    candidates.append((f"{upper_name}/{_pc_name(root_pc + third_iv, use_sharps)}", 0.89))
+    candidates.append((f"{upper_name}/{_pc_name(root_pc + 7, use_sharps)}", 0.85))
+
+    # 同ルートの展開・バリエーション
+    same_root_alts = (
+        ["m7", "m6", "m", "m7b5", "sus4"]
+        if is_minor_chord
+        else ["maj7", "7", "6", "sus4", "add9", "m"]
+    )
+    for idx, alt_suf in enumerate(same_root_alts):
+        if alt_suf != suffix:
+            candidates.append((f"{_pc_name(root_pc, use_sharps)}{alt_suf}", 0.90 - idx * 0.05))
+
+    # 平行調・同主調・代理コード (3度上下、トライトーン代理)
+    rel_pc = (root_pc + 3) % 12 if is_minor_chord else (root_pc - 3) % 12
+    rel_suf = "" if is_minor_chord else "m"
+    candidates.append((f"{_pc_name(rel_pc, use_sharps)}{rel_suf}", 0.82))
+    candidates.append((f"{_pc_name(root_pc + 4, use_sharps)}m7", 0.74))
+    candidates.append((f"{_pc_name(root_pc + 6, use_sharps)}7", 0.70))
+
+    # キーのダイアトニック補完
+    scale_pcs = (0, 2, 4, 5, 7, 9, 11) if key_mode == "major" else (0, 2, 3, 5, 7, 8, 10)
+    for pc_off in scale_pcs:
+        pc = (key_root + pc_off) % 12
+        for suf in ("", "m", "7", "m7"):
+            if _is_diatonic_chord(pc, suf, key_root, key_mode):
+                cname = f"{_pc_name(pc, use_sharps)}{suf}"
+                if cname != chord_name:
+                    candidates.append((cname, 0.66))
+
+    seen: set[str] = set()
+    out: list[ChordCandidate] = []
+    for cname, sc in sorted(candidates, key=lambda x: x[1], reverse=True):
+        if cname in seen or cname == chord_name:
+            continue
+        seen.add(cname)
+        out.append(ChordCandidate(chord=cname, score=round(sc, 3), category="proximity"))
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _build_cof_candidates(chord_name: str, use_sharps: bool = True) -> list[ChordCandidate]:
+    """五度圏に基づく近傍コード候補をスコア付きで生成する。"""
+    root_pc, _ = parse_chord_symbol(chord_name)
+    steps = [
+        ((root_pc + 7) % 12, "", 0.92),
+        ((root_pc + 7) % 12, "7", 0.88),
+        ((root_pc + 5) % 12, "", 0.86),
+        ((root_pc + 5) % 12, "m", 0.80),
+        ((root_pc + 2) % 12, "m7", 0.76),
+        ((root_pc + 10) % 12, "", 0.72),
+        ((root_pc + 9) % 12, "m", 0.68),
+        ((root_pc + 4) % 12, "m", 0.64),
+        ((root_pc + 3) % 12, "", 0.60),
+    ]
+    out: list[ChordCandidate] = []
+    seen: set[str] = {chord_name}
+    for pc, suf, sc in steps:
+        cname = f"{_pc_name(pc, use_sharps)}{suf}"
+        if cname in seen:
+            continue
+        seen.add(cname)
+        out.append(ChordCandidate(chord=cname, score=sc, category="circle_of_fifths"))
+    return out
+
+
+def _build_cadence_candidates(
+    prev_chord: str | None,
+    next_chord: str | None,
+    key_root: int,
+    key_mode: str,
+) -> list[ChordCandidate]:
+    """前後コードおよび五度進行 (V->I, II->V->I) に基づくカデンツ候補を算出する。"""
+    use_sharps = _use_sharps_for_key(key_root, key_mode)
+    prev_root = parse_chord_symbol(prev_chord)[0] if prev_chord else None
+    next_root = parse_chord_symbol(next_chord)[0] if next_chord else None
+
+    scored: list[tuple[str, float]] = []
+    for idx in range(len(_VOCAB_ROOTS)):
+        r_pc = _VOCAB_ROOTS[idx]
+        suf = _VOCAB_SUFFIXES[idx]
+        if suf not in {"", "m", "7", "maj7", "m7", "m7b5", "sus4"}:
+            continue
+        cname = f"{_pc_name(r_pc, use_sharps)}{suf}"
+        score = 0.45
+        if _is_diatonic_chord(r_pc, suf, key_root, key_mode):
+            score += 0.25
+        if prev_root is not None:
+            diff_from_prev = (r_pc - prev_root) % 12
+            if diff_from_prev == 5:
+                score += 0.22
+            elif diff_from_prev in {2, 7, 10}:
+                score += 0.12
+        if next_root is not None:
+            diff_to_next = (next_root - r_pc) % 12
+            if diff_to_next == 5:
+                score += 0.25 if suf in {"7", ""} else 0.14
+            elif diff_to_next == 1:
+                score += 0.12
+        scored.append((cname, min(0.99, score)))
+
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return [
+        ChordCandidate(chord=cname, score=round(sc, 3), category="cadence")
+        for cname, sc in scored[:10]
+    ]
+
+
+def refresh_segment_candidates(
+    segments: list[ChordSegment],
+    key_root: int,
+    key_mode: str,
+) -> None:
+    """全区間の近親・五度圏・カデンツ候補リストを最新化する。"""
+    use_sharps = _use_sharps_for_key(key_root, key_mode)
+    for i, seg in enumerate(segments):
+        prev_c = segments[i - 1].chord if i > 0 else None
+        next_c = segments[i + 1].chord if i + 1 < len(segments) else None
+        seg.proximity_candidates = _build_proximity_candidates(seg.chord, key_root, key_mode)
+        seg.cof_candidates = _build_cof_candidates(seg.chord, use_sharps=use_sharps)
+        seg.cadence_candidates = _build_cadence_candidates(prev_c, next_c, key_root, key_mode)
+
+
+def _generate_beat_grid_from_tempo_events(
+    duration_sec: float,
+    tempo_events: list[tuple[int, float]] | None,
+    sample_rate: int,
+    beats_per_bar: int,
+    fallback_bpm: float,
+) -> tuple[list[float], float]:
+    """セッションテンポイベント（または推定テンポ）から SoundCraft 基準の拍時刻列を生成する。"""
+    if tempo_events:
+        events = sorted(tempo_events, key=lambda x: x[0])
+        base_bpm = float(events[0][1])
+        beat_times: list[float] = []
+        b = 0
+        while True:
+            t_sec = _beats_to_sample(float(b), events, sample_rate) / float(sample_rate)
+            if t_sec >= duration_sec - 0.03:
+                break
+            beat_times.append(t_sec)
+            b += 1
+        if len(beat_times) >= max(2, beats_per_bar):
+            return beat_times, base_bpm
+
+    bpm = max(30.0, float(fallback_bpm))
+    step = 60.0 / bpm
+    beat_times = []
+    t = 0.0
+    while t < duration_sec - 0.03:
+        beat_times.append(t)
+        t += step
+    return beat_times, bpm
+
+
+def analyze_audio_chords(
+    audio_path: str | Path,
+    *,
+    tempo_events: list[tuple[int, float]] | None = None,
+    session_sample_rate: int = 48000,
+    beats_per_bar: int = 4,
+    bars_per_segment: int = 1,
+) -> ChordAnalysisResult:
+    """音声ファイルからビート同期クロマ解析＋ビタビ平滑化でコード進行を検出する。"""
+    path = Path(audio_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"音声ファイルが見つかりません: {path}")
+
+    y, sr = librosa.load(str(path), sr=22050, mono=True)
+    duration_sec = float(len(y)) / float(sr) if sr > 0 else 0.0
+    waveform_peaks = _extract_waveform_peaks(y, num_bins=2000)
+
+    if duration_sec <= 0.1:
+        raise ValueError("音声ファイルが短すぎるためコード検出を実行できません。")
+
+    # ハーモニック成分を抽出し、チューニング補正付きで上物/ベース帯域クロマを分離計算
+    y_harm = librosa.effects.harmonic(y, margin=3.0)
+    tuning = float(librosa.estimate_tuning(y=y_harm, sr=sr))
+    upper_chroma = librosa.feature.chroma_cqt(
+        y=y_harm,
+        sr=sr,
+        hop_length=512,
+        fmin=librosa.note_to_hz("C3"),
+        n_octaves=3,
+        bins_per_octave=36,
+        tuning=tuning,
+    )
+    bass_chroma = librosa.feature.chroma_cqt(
+        y=y_harm,
+        sr=sr,
+        hop_length=512,
+        fmin=librosa.note_to_hz("C1"),
+        n_octaves=3,
+        bins_per_octave=36,
+        tuning=tuning,
+    )
+    combined_chroma = upper_chroma + 0.40 * bass_chroma
+
+    # 全体キー推定 & 調に応じた音名表記決定
+    mean_chroma = np.mean(combined_chroma, axis=1)
+    key_name, key_root, key_mode = _estimate_key(mean_chroma)
+    use_sharps = _use_sharps_for_key(key_root, key_mode)
+
+    # 拍時刻の決定（セッションテンポマップ優先、なければ librosa beat_track）
+    if tempo_events:
+        beat_times, bpm = _generate_beat_grid_from_tempo_events(
+            duration_sec, tempo_events, session_sample_rate, beats_per_bar, 120.0
+        )
+    else:
+        tempo_est, beat_frames = librosa.beat.beat_track(y=y, sr=sr, hop_length=512)
+        est_bpm = float(np.asarray(tempo_est).reshape(-1)[0]) if np.size(tempo_est) > 0 else 120.0
+        raw_beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=512).tolist()
+        if len(raw_beats) >= beats_per_bar:
+            beat_times = [float(b) for b in raw_beats]
+            bpm = est_bpm if est_bpm > 0 else 120.0
+        else:
+            beat_times, bpm = _generate_beat_grid_from_tempo_events(
+                duration_sec, None, session_sample_rate, beats_per_bar, est_bpm
+            )
+
+    # 拍単位（1拍ごと）に区切り、上物・ベース別のクロマと類似スコアを集約する
+    beat_bounds: list[tuple[int, int, float, float]] = []
+    for start_b in range(len(beat_times)):
+        end_b = start_b + 1
+        start_s = beat_times[start_b]
+        end_s = beat_times[end_b] if end_b < len(beat_times) else duration_sec
+        if end_s - start_s >= 0.08:
+            beat_bounds.append((start_b, end_b, start_s, end_s))
+
+    if not beat_bounds:
+        beat_bounds.append((0, len(beat_times), 0.0, duration_sec))
+
+    n_beats = len(beat_bounds)
+    n_chords = len(_VOCAB_ROOTS)
+    obs_scores = np.zeros((n_beats, n_chords), dtype=np.float32)
+    bass_vecs = np.zeros((n_beats, 12), dtype=np.float32)
+
+    for b_idx, (_, _, s_sec, e_sec) in enumerate(beat_bounds):
+        f_start = max(0, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=512)))
+        f_end = min(
+            upper_chroma.shape[1], int(librosa.time_to_frames(e_sec, sr=sr, hop_length=512))
+        )
+        if f_end <= f_start:
+            f_end = min(upper_chroma.shape[1], f_start + 1)
+
+        # 中央値と平均のブレンドで経過音・打鍵ノイズを抑制
+        up_slice = upper_chroma[:, f_start:f_end]
+        up_vec = 0.6 * np.mean(up_slice, axis=1) + 0.4 * np.median(up_slice, axis=1)
+        bs_slice = bass_chroma[:, f_start:f_end]
+        bs_vec = 0.6 * np.mean(bs_slice, axis=1) + 0.4 * np.median(bs_slice, axis=1)
+
+        bs_norm = float(np.linalg.norm(bs_vec))
+        if bs_norm > 1e-8:
+            bs_vec = bs_vec / bs_norm
+        bass_vecs[b_idx] = bs_vec
+
+        comb_vec = up_vec + 0.30 * bs_vec * float(np.linalg.norm(up_vec) + 1e-6)
+        comb_norm = float(np.linalg.norm(comb_vec))
+        if comb_norm > 1e-8:
+            comb_vec = comb_vec / comb_norm
+            sims = _VOCAB_MATRIX @ comb_vec
+        else:
+            sims = np.zeros(n_chords, dtype=np.float32)
+
+        for c_idx in range(n_chords):
+            r_pc = _VOCAB_ROOTS[c_idx]
+            suf = _VOCAB_SUFFIXES[c_idx]
+            # 複雑度ペナルティ（過剰な 6th / add9 誤検出を防止）
+            sims[c_idx] -= _VOCAB_COMPLEXITIES[c_idx]
+            # キー適合ボーナス
+            if _is_diatonic_chord(r_pc, suf, key_root, key_mode):
+                sims[c_idx] += 0.06
+            elif _is_secondary_dominant(r_pc, suf, key_root, key_mode):
+                sims[c_idx] += 0.025
+            # ベース音一致スコア（ルートがベース帯域で鳴っている場合に加点）
+            sims[c_idx] += 0.14 * float(bs_vec[r_pc])
+        obs_scores[b_idx] = sims
+
+    # 拍位置に応じたビタビ平滑化（小節頭・半小節頭でのコード切替を優先し、弱拍での細切れを防止）
+    dp = np.zeros((n_beats, n_chords), dtype=np.float32)
+    back = np.zeros((n_beats, n_chords), dtype=np.int32)
+    dp[0] = obs_scores[0]
+
+    for t in range(1, n_beats):
+        beat_pos = beat_bounds[t][0]
+        if beat_pos % max(1, beats_per_bar) == 0:
+            stay_bonus = 0.09
+        elif beats_per_bar >= 4 and beat_pos % 2 == 0:
+            stay_bonus = 0.15
+        else:
+            stay_bonus = 0.25
+
+        prev_dp = dp[t - 1]
+        best_prev_idx = int(np.argmax(prev_dp))
+        best_prev_val = float(prev_dp[best_prev_idx])
+        for c_idx in range(n_chords):
+            best_score = best_prev_val
+            best_from = best_prev_idx
+            stay_score = float(prev_dp[c_idx]) + stay_bonus
+            if stay_score > best_score:
+                best_score = stay_score
+                best_from = c_idx
+            dp[t, c_idx] = best_score + float(obs_scores[t, c_idx])
+            back[t, c_idx] = best_from
+
+    chosen_upper = [0] * n_beats
+    chosen_upper[-1] = int(np.argmax(dp[-1]))
+    for t in range(n_beats - 1, 0, -1):
+        chosen_upper[t - 1] = int(back[t, chosen_upper[t]])
+
+    # 各拍のオンベース（分数コード）判定: ベース帯域でルート以外の音が明確に強い場合のみ付与
+    chosen_labels: list[str] = []
+    for t in range(n_beats):
+        c_idx = chosen_upper[t]
+        r_pc = _VOCAB_ROOTS[c_idx]
+        suf = _VOCAB_SUFFIXES[c_idx]
+        intervals = _VOCAB_INTERVALS[c_idx]
+        chord_pcs = {(r_pc + iv) % 12 for iv in intervals}
+        upper_label = f"{_pc_name(r_pc, use_sharps)}{suf}"
+
+        bs_vec = bass_vecs[t]
+        top_bass_pc = int(np.argmax(bs_vec))
+        bass_strength = float(bs_vec[top_bass_pc])
+        root_bass_strength = float(bs_vec[r_pc])
+        is_valid_slash = top_bass_pc in chord_pcs or _is_in_key_scale(
+            top_bass_pc, key_root, key_mode
+        )
+        beat_pos = beat_bounds[t][0]
+        min_ratio = (
+            1.25
+            if (beat_pos % max(1, beats_per_bar) == 0 or (beats_per_bar >= 4 and beat_pos % 2 == 0))
+            else 1.55
+        )
+        if (
+            top_bass_pc != r_pc
+            and is_valid_slash
+            and bass_strength >= 0.45
+            and bass_strength > root_bass_strength * min_ratio
+        ):
+            chosen_labels.append(f"{upper_label}/{_pc_name(top_bass_pc, use_sharps)}")
+        else:
+            chosen_labels.append(upper_label)
+
+    # 連続して同じコード（オンコード含む）となった拍を 1 つの ChordSegment に統合する
+    merged_groups: list[tuple[int, int, float, float, str, int, int, int]] = []
+    cur_start_idx = 0
+    for t in range(1, n_beats + 1):
+        if t == n_beats or chosen_labels[t] != chosen_labels[cur_start_idx]:
+            sb = beat_bounds[cur_start_idx][0]
+            eb = beat_bounds[t - 1][1]
+            ss = beat_bounds[cur_start_idx][2]
+            es = beat_bounds[t - 1][3]
+            merged_groups.append(
+                (
+                    sb,
+                    eb,
+                    ss,
+                    es,
+                    chosen_labels[cur_start_idx],
+                    chosen_upper[cur_start_idx],
+                    cur_start_idx,
+                    t,
+                )
+            )
+            cur_start_idx = t
+
+    segments: list[ChordSegment] = []
+    for sb, eb, ss, es, chord_label, c_idx, b_start, b_end in merged_groups:
+        sims = np.mean(obs_scores[b_start:b_end], axis=0)
+        seg_bass = np.mean(bass_vecs[b_start:b_end], axis=0)
+        max_sim = max(1e-6, float(np.max(sims)))
+        top_indices = np.argsort(sims)[::-1][:10]
+
+        cand_pairs: list[tuple[str, float]] = []
+        top_bass_pc = int(np.argmax(seg_bass))
+        top_bass_val = float(seg_bass[top_bass_pc])
+        for i_raw in top_indices:
+            ii = int(i_raw)
+            ir = _VOCAB_ROOTS[ii]
+            isuf = _VOCAB_SUFFIXES[ii]
+            cname = f"{_pc_name(ir, use_sharps)}{isuf}"
+            sc = max(0.0, min(1.0, float(sims[ii]) / max_sim))
+            cand_pairs.append((cname, round(sc, 3)))
+            if top_bass_pc != ir and top_bass_val >= 0.40:
+                slash_name = f"{cname}/{_pc_name(top_bass_pc, use_sharps)}"
+                slash_sc = min(0.99, round(sc * 0.96 + 0.04 * top_bass_val, 3))
+                cand_pairs.append((slash_name, slash_sc))
+
+        # 重複排除して上位 10 件を Detected 候補として保持
+        seen_det: set[str] = set()
+        detected: list[ChordCandidate] = []
+        for cname, sc in sorted(cand_pairs, key=lambda x: x[1], reverse=True):
+            if cname in seen_det:
+                continue
+            seen_det.add(cname)
+            detected.append(ChordCandidate(chord=cname, score=sc, category="detected"))
+            if len(detected) >= 10:
+                break
+
+        conf = max(0.0, min(1.0, float(sims[c_idx]) / max_sim))
+        segments.append(
+            ChordSegment(
+                start_sec=ss,
+                end_sec=es,
+                start_beat=sb,
+                end_beat=eb,
+                chord=chord_label,
+                confidence=conf,
+                detected_candidates=detected,
+            )
+        )
+
+    beat_top_scores: list[dict[str, float]] = []
+    for t in range(n_beats):
+        row = obs_scores[t]
+        row_max = max(1e-6, float(np.max(row)))
+        top_idx = np.argsort(row)[::-1][:10]
+        b_map: dict[str, float] = {}
+        for i_raw in top_idx:
+            ii = int(i_raw)
+            cname = f"{_pc_name(_VOCAB_ROOTS[ii], use_sharps)}{_VOCAB_SUFFIXES[ii]}"
+            b_map[cname] = round(max(0.0, min(1.0, float(row[ii]) / row_max)), 3)
+        beat_top_scores.append(b_map)
+
+    refresh_segment_candidates(segments, key_root, key_mode)
+
+    return ChordAnalysisResult(
+        audio_path=str(path),
+        duration_sec=duration_sec,
+        key_name=key_name,
+        key_root_pc=key_root,
+        key_mode=key_mode,
+        bpm=bpm,
+        beats_per_bar=beats_per_bar,
+        beat_times=beat_times,
+        waveform_peaks=waveform_peaks,
+        segments=segments,
+        beat_top_scores=beat_top_scores,
+    )
+
+
+def _candidates_from_beat_scores(
+    beat_top_scores: list[dict[str, float]],
+    start_beat: int,
+    end_beat: int,
+    fallback: list[ChordCandidate],
+) -> list[ChordCandidate]:
+    """拍別スコア辞書から指定拍範囲の Detected 候補を再集計する。"""
+    if not beat_top_scores or start_beat >= end_beat:
+        return list(fallback)
+    agg: dict[str, float] = {}
+    count = 0
+    for b in range(max(0, start_beat), min(len(beat_top_scores), end_beat)):
+        for cname, sc in beat_top_scores[b].items():
+            agg[cname] = agg.get(cname, 0.0) + float(sc)
+        count += 1
+    if count == 0 or not agg:
+        return list(fallback)
+    max_val = max(1e-6, max(agg.values()))
+    ranked = sorted(agg.items(), key=lambda x: x[1], reverse=True)[:10]
+    return [
+        ChordCandidate(
+            chord=cname,
+            score=round(max(0.0, min(1.0, val / max_val)), 3),
+            category="detected",
+        )
+        for cname, val in ranked
+    ]
+
+
+def apply_edit_trend_ahead(result: ChordAnalysisResult) -> list[int]:
+    """編集済み境界 (edited_until_index) より左側は一切変更せず、右側のみ傾向を先読みして更新する。
+
+    コードの置換・進行傾向に加え、境界左側の分割・結合パターンも学習して右側に反映する。
+
+    Returns:
+        先読みによってコードまたは境界が変更された右側区間インデックスのリスト。
+    """
+    segments = result.segments
+    bound = result.edited_until_index
+    if bound < 0 or bound >= len(segments) - 1:
+        return []
+
+    # 1. 編集済み領域 (0 .. bound) から置換・進行・分割・結合パターンを学習する
+    rep_counts: dict[str, dict[str, int]] = {}
+    bigram: dict[str, dict[str, int]] = {}
+    trigram: dict[tuple[str, str], dict[str, int]] = {}
+    vocab: dict[str, int] = {}
+    merge_pairs: dict[tuple[str, str], str] = {}
+    has_merge_history = False
+    split_by_orig: dict[str, tuple[int, int, str, str]] = {}
+    split_chord_pairs: set[tuple[str, str]] = set()
+
+    for i in range(bound + 1):
+        seg = segments[i]
+        orig = seg.original_chord or seg.chord
+        cur = seg.chord
+        rep_counts.setdefault(orig, {})
+        rep_counts[orig][cur] = rep_counts[orig].get(cur, 0) + 1
+        vocab[cur] = vocab.get(cur, 0) + 1
+        if i >= 1:
+            p1 = segments[i - 1].chord
+            bigram.setdefault(p1, {})
+            bigram[p1][cur] = bigram[p1].get(cur, 0) + 1
+        if i >= 2:
+            key2 = (segments[i - 2].chord, segments[i - 1].chord)
+            trigram.setdefault(key2, {})
+            trigram[key2][cur] = trigram[key2].get(cur, 0) + 1
+
+        if seg.was_merged:
+            has_merge_history = True
+            if len(seg.merged_from_originals) >= 2:
+                pair = (seg.merged_from_originals[0], seg.merged_from_originals[1])
+                merge_pairs[pair] = cur
+
+        if i >= 1 and segments[i - 1].was_split and seg.was_split:
+            prev_s = segments[i - 1]
+            if prev_s.end_beat == seg.start_beat:
+                l_span = max(1, prev_s.end_beat - prev_s.start_beat)
+                r_span = max(1, seg.end_beat - seg.start_beat)
+                s_orig = prev_s.original_chord or prev_s.chord
+                split_by_orig[s_orig] = (l_span, r_span, prev_s.chord, cur)
+                split_chord_pairs.add((prev_s.chord, cur))
+
+    changed_indices: set[int] = set()
+
+    # 2A. 結合先読み（厳密に bound + 1 以降のみ）
+    if merge_pairs:
+        j = bound + 1
+        while j + 1 < len(segments):
+            s1 = segments[j]
+            s2 = segments[j + 1]
+            pair = (s1.original_chord or s1.chord, s2.original_chord or s2.chord)
+            if pair in merge_pairs and not s1.was_merged:
+                target_chord = merge_pairs[pair]
+                s1.end_sec = s2.end_sec
+                s1.end_beat = s2.end_beat
+                s1.chord = target_chord
+                s1.predicted_by_edit = True
+                s1.was_merged = True
+                s1.merged_from_originals = [pair[0], pair[1]]
+                s1.detected_candidates = _candidates_from_beat_scores(
+                    result.beat_top_scores, s1.start_beat, s1.end_beat, s1.detected_candidates
+                )
+                del segments[j + 1]
+                changed_indices.add(j)
+                continue
+            j += 1
+
+    # 2B. 分割先読み（厳密に bound + 1 以降のみ）
+    if split_by_orig or split_chord_pairs:
+        j = bound + 1
+        while j < len(segments):
+            seg = segments[j]
+            span = seg.end_beat - seg.start_beat
+            orig = seg.original_chord or seg.chord
+            if span >= 2 and not seg.was_split:
+                split_info = split_by_orig.get(orig)
+                mid_beat: int | None = None
+                left_chord_hint: str | None = None
+                right_chord_hint: str | None = None
+
+                if split_info is not None:
+                    l_span, r_span, c1, c2 = split_info
+                    ratio = l_span / float(max(1, l_span + r_span))
+                    cand_mid = seg.start_beat + max(1, min(span - 1, round(span * ratio)))
+                    mid_beat = cand_mid
+                    left_chord_hint = c1
+                    right_chord_hint = c2
+                elif split_chord_pairs and result.beat_top_scores:
+                    cand_mid = seg.start_beat + span // 2
+                    l_cands = _candidates_from_beat_scores(
+                        result.beat_top_scores, seg.start_beat, cand_mid, seg.detected_candidates
+                    )
+                    r_cands = _candidates_from_beat_scores(
+                        result.beat_top_scores, cand_mid, seg.end_beat, seg.detected_candidates
+                    )
+                    if (
+                        l_cands
+                        and r_cands
+                        and (l_cands[0].chord, r_cands[0].chord) in split_chord_pairs
+                    ):
+                        mid_beat = cand_mid
+                        left_chord_hint = l_cands[0].chord
+                        right_chord_hint = r_cands[0].chord
+
+                if mid_beat is not None and left_chord_hint and right_chord_hint:
+                    if mid_beat < len(result.beat_times):
+                        mid_sec = result.beat_times[mid_beat]
+                    else:
+                        mid_sec = 0.5 * (seg.start_sec + seg.end_sec)
+                    left_cands = _candidates_from_beat_scores(
+                        result.beat_top_scores, seg.start_beat, mid_beat, seg.detected_candidates
+                    )
+                    right_cands = _candidates_from_beat_scores(
+                        result.beat_top_scores, mid_beat, seg.end_beat, seg.detected_candidates
+                    )
+                    left_seg = ChordSegment(
+                        start_sec=seg.start_sec,
+                        end_sec=mid_sec,
+                        start_beat=seg.start_beat,
+                        end_beat=mid_beat,
+                        chord=left_chord_hint,
+                        confidence=seg.confidence,
+                        original_chord=orig,
+                        predicted_by_edit=True,
+                        was_split=True,
+                        detected_candidates=left_cands,
+                    )
+                    right_seg = ChordSegment(
+                        start_sec=mid_sec,
+                        end_sec=seg.end_sec,
+                        start_beat=mid_beat,
+                        end_beat=seg.end_beat,
+                        chord=right_chord_hint,
+                        confidence=seg.confidence,
+                        original_chord=orig,
+                        predicted_by_edit=True,
+                        was_split=True,
+                        detected_candidates=right_cands,
+                    )
+                    segments[j : j + 1] = [left_seg, right_seg]
+                    changed_indices.add(j)
+                    changed_indices.add(j + 1)
+                    j += 2
+                    continue
+            j += 1
+
+    # 2C. コード置換・進行傾向の先読み（厳密に右側 bound + 1 .. end のみ）
+    for j in range(bound + 1, len(segments)):
+        seg = segments[j]
+        if seg.was_split:
+            continue
+        orig = seg.original_chord or seg.chord
+        audio_scores: dict[str, float] = {c.chord: float(c.score) for c in seg.detected_candidates}
+        if orig not in audio_scores:
+            audio_scores[orig] = max(0.75, float(seg.confidence))
+
+        cand_set: set[str] = set(audio_scores.keys()) | {orig}
+        if orig in rep_counts:
+            cand_set |= set(rep_counts[orig].keys())
+
+        p1 = segments[j - 1].chord if j >= 1 else None
+        p2 = segments[j - 2].chord if j >= 2 else None
+
+        orig_map = rep_counts.get(orig, {})
+        orig_total = sum(orig_map.values())
+        bi_map = bigram.get(p1, {}) if p1 else {}
+        bi_total = sum(bi_map.values())
+        tri_map = trigram.get((p2, p1), {}) if (p1 and p2) else {}
+        tri_total = sum(tri_map.values())
+
+        best_chord = seg.chord
+        best_score = -1.0
+
+        for cand in cand_set:
+            score = audio_scores.get(cand, 0.72)
+
+            if orig_total > 0 and cand in orig_map:
+                ratio = orig_map[cand] / float(orig_total)
+                if cand != orig:
+                    score += 0.28 * ratio
+                else:
+                    score += 0.05 * ratio
+
+            if tri_total > 0 and cand in tri_map:
+                score += 0.18 * (tri_map[cand] / float(tri_total))
+
+            if bi_total > 0 and cand in bi_map:
+                score += 0.10 * (bi_map[cand] / float(bi_total))
+
+            if cand in vocab:
+                score += 0.03
+
+            if score > best_score:
+                best_score = score
+                best_chord = cand
+
+        if seg.chord != best_chord:
+            seg.chord = best_chord
+            changed_indices.add(j)
+        seg.predicted_by_edit = seg.predicted_by_edit or (best_chord != orig)
+
+    # 2D. 事後結合: 結合履歴があり、右側で同一コードが小節境界内に連続している場合は統合する
+    if has_merge_history:
+        bpb = max(1, result.beats_per_bar)
+        j = bound + 1
+        while j + 1 < len(segments):
+            s1 = segments[j]
+            s2 = segments[j + 1]
+            if (
+                s1.chord == s2.chord
+                and not s1.was_split
+                and not s2.was_split
+                and (s1.end_beat - s1.start_beat) + (s2.end_beat - s2.start_beat) <= bpb
+            ):
+                s1.end_sec = s2.end_sec
+                s1.end_beat = s2.end_beat
+                s1.predicted_by_edit = True
+                s1.was_merged = True
+                del segments[j + 1]
+                changed_indices.add(j)
+                continue
+            j += 1
+
+    if changed_indices:
+        refresh_segment_candidates(segments, result.key_root_pc, result.key_mode)
+    return sorted(changed_indices)

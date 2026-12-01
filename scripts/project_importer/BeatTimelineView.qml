@@ -12,6 +12,7 @@ Item {
     property bool canDeleteMarker: false
     property real durationSec: 0.0
     property real playheadSec: 0.0
+    property bool playing: false
     property int selectedMarkerIndex: 0
     property var tempoMarkers: []
     property string timeSignatureText: "4/4"
@@ -167,13 +168,15 @@ Item {
             }
         }
 
-        // 右側スクロール可能 4 段タイムライン
-        ScrollView {
+        // 右側スクロール可能 4 段タイムライン（再生時自動ページ送り対応）
+        TimelineScrollView {
             id: scrollView
 
             Layout.fillHeight: true
             Layout.fillWidth: true
-            clip: true
+            autoFollow: root.playing
+            durationSec: root.durationSec
+            playheadSec: root.playheadSec
 
             Column {
                 id: timelineCol
@@ -185,6 +188,8 @@ Item {
                 TimelineRuler {
                     id: rulerCanvas
 
+                    beatTimes: root.beatTimes
+                    beatsPerBar: root.beatsPerBar
                     durationSec: root.durationSec
                     playheadSec: root.playheadSec
                     width: timelineCol.width

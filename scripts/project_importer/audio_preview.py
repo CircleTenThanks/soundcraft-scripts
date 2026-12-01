@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from PySide6.QtCore import QIODevice, QObject, QTimer, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QTimer, Signal
 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
 
 
@@ -47,11 +47,14 @@ class AudioClickPreviewPlayer(QObject):
         self._sample_rate = 44100
         self._music = np.zeros(0, dtype=np.float32)
         self._click = np.zeros(0, dtype=np.float32)
+        self._overlay = np.zeros(0, dtype=np.float32)
         self._cursor = 0
         self._music_volume = 0.75
         self._click_volume = 0.85
         self._music_muted = False
         self._click_muted = False
+        self._overlay_enabled = False
+        self._overlay_volume = 0.75
         self._playing = False
 
         self._pump_timer = QTimer(self)
@@ -87,6 +90,31 @@ class AudioClickPreviewPlayer(QObject):
         """クリック音側の音量とミュート状態を更新する。"""
         self._click_volume = max(0.0, min(1.0, volume))
         self._click_muted = muted
+
+    def set_chord_overlay(self, events: list[tuple[float, float, list[int]]]) -> None:
+        """コード区間リストから同時再生用和音トラックを構築する。"""
+        if len(self._music) == 0:
+            self._overlay = np.zeros(0, dtype=np.float32)
+            return
+        overlay = np.zeros(len(self._music), dtype=np.float32)
+        for start_sec, end_sec, pitches in events:
+            if not pitches or end_sec <= start_sec:
+                continue
+            s_idx = int(max(0.0, start_sec) * self._sample_rate)
+            e_idx = int(min(len(overlay) / float(self._sample_rate), end_sec) * self._sample_rate)
+            if e_idx <= s_idx or s_idx >= len(overlay):
+                continue
+            dur = min(2.5, max(0.15, (e_idx - s_idx) / float(self._sample_rate)))
+            wave = synthesize_piano_chord(pitches, duration_sec=dur, sample_rate=self._sample_rate)
+            copy_len = min(len(wave), e_idx - s_idx, len(overlay) - s_idx)
+            overlay[s_idx : s_idx + copy_len] += wave[:copy_len]
+        self._overlay = np.clip(overlay, -1.0, 1.0)
+
+    def set_overlay_enabled(self, enabled: bool, volume: float | None = None) -> None:
+        """コードプレビュー音の同時再生 ON/OFF と音量を切り替える。"""
+        self._overlay_enabled = bool(enabled)
+        if volume is not None:
+            self._overlay_volume = max(0.0, min(1.0, float(volume)))
 
     def play(self, start_sec: float | None = None) -> None:
         """再生を開始する。"""
@@ -145,6 +173,8 @@ class AudioClickPreviewPlayer(QObject):
             mixed = self._music[self._cursor : end] * m_gain
             if len(self._click) >= end:
                 mixed = mixed + self._click[self._cursor : end] * c_gain
+            if self._overlay_enabled and len(self._overlay) >= end:
+                mixed = mixed + self._overlay[self._cursor : end] * self._overlay_volume
             pcm = np.clip(mixed, -1.0, 1.0).astype(np.float32).tobytes()
             written = self._io.write(pcm)
             if written > 0:
@@ -153,3 +183,83 @@ class AudioClickPreviewPlayer(QObject):
         self.positionChanged.emit(self._cursor / float(self._sample_rate))
         if self._cursor >= len(self._music) and self._sink.bytesFree() >= self._sink.bufferSize():
             self.stop()
+
+
+def synthesize_piano_chord(
+    midi_pitches: list[int],
+    duration_sec: float = 1.25,
+    sample_rate: int = 44100,
+) -> np.ndarray:
+    """MIDI ピッチ列からピアノ風の倍音付き和音波形 (float32) を合成する。"""
+    n_samples = max(1, int(duration_sec * sample_rate))
+    mix = np.zeros(n_samples, dtype=np.float32)
+    if not midi_pitches:
+        return mix
+
+    t_all = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
+    harmonics = ((1.0, 1.0), (2.0, 0.42), (3.0, 0.18), (4.0, 0.07))
+
+    for idx, pitch in enumerate(midi_pitches):
+        # わずかなアルペジオ感 (12ms ずつ) で弾いたときの聴き分けやすさを向上
+        onset = int(idx * 0.012 * sample_rate)
+        if onset >= n_samples:
+            continue
+        t = t_all[: n_samples - onset]
+        freq = 440.0 * (2.0 ** ((float(pitch) - 69.0) / 12.0))
+        attack = np.minimum(1.0, t / 0.008)
+        decay = np.exp(-t * 3.4)
+        tone = np.zeros_like(t)
+        for mult, amp in harmonics:
+            if freq * mult < sample_rate * 0.45:
+                tone += amp * np.sin(2.0 * np.pi * freq * mult * t)
+        mix[onset:] += tone * attack * decay
+
+    peak = float(np.max(np.abs(mix))) if mix.size > 0 else 0.0
+    if peak > 0.0:
+        mix = (mix / peak) * 0.45
+    return np.clip(mix, -1.0, 1.0).astype(np.float32)
+
+
+class ChordPreviewPlayer(QObject):
+    """コードクリック時の即時ピアノ和音試聴プレーヤー。"""
+
+    def __init__(self, parent: QObject | None = None, sample_rate: int = 44100) -> None:
+        super().__init__(parent)
+        self._sample_rate = sample_rate
+        self._sink: QAudioSink | None = None
+        self._buffer: QBuffer | None = None
+        self._byte_array: QByteArray | None = None
+
+    def play_pitches(self, midi_pitches: list[int], duration_sec: float = 1.25) -> None:
+        """指定された MIDI ピッチ群の和音を即座に再生する。"""
+        self.stop()
+        if not midi_pitches:
+            return
+
+        wave = synthesize_piano_chord(
+            midi_pitches, duration_sec=duration_sec, sample_rate=self._sample_rate
+        )
+        self._byte_array = QByteArray(wave.tobytes())
+        self._buffer = QBuffer(self._byte_array, self)
+        self._buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+
+        if self._sink is None:
+            fmt = QAudioFormat()
+            fmt.setSampleRate(self._sample_rate)
+            fmt.setChannelCount(1)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)
+            device = QMediaDevices.defaultAudioOutput()
+            self._sink = QAudioSink(device, fmt, self)
+            self._sink.setBufferSize(int(self._sample_rate * 4 * 0.15))
+
+        self._sink.start(self._buffer)
+
+    def stop(self) -> None:
+        """再生中の和音プレビューを停止する。"""
+        if self._sink is not None:
+            self._sink.stop()
+        if self._buffer is not None:
+            self._buffer.close()
+            self._buffer.deleteLater()
+            self._buffer = None
+        self._byte_array = None
