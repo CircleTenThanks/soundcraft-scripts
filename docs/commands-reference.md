@@ -52,6 +52,8 @@ Control Protocol / MCP の `execute`（または `engine.execute`）から呼び
 | `track.duplicate` | トラック（音源・クリップ・オートメーション含む）を複製 | `{tracks?, playlists?, automation?, inserts?, sends?}` |
 | `track.make_inactive` | トラックのアクティブ／非アクティブ（処理除外）を切り替え | `{tracks?, inactive?: bool}` |
 | `track.save_preset` / `track.load_preset` | トラックの音源・ステートを JSON プリセットへ保存 / 復元 | `{track, path}` / `{tracks?, path}` |
+| `track.color` | トラックの色（RGB またはパレット番号 0..15）を設定 | `{tracks?, color: [r,g,b] \| 0..15}` |
+| `track.move` | トラックの並び順位置を移動 | `{track, to: index}` |
 | `track.elastic` | Elastic Audio アルゴリズムを設定 | `{tracks?, algorithm}` |
 | `mix.instrument` | インストゥルメンタルトラックへ音源プラグインを割り当て | `{track, plugin}` |
 | `mix.volume` / `mix.pan` | トラックの音量（dB）・パンを設定 | `{tracks?, db}` / `{tracks?, pan}` |
@@ -76,6 +78,6 @@ Control Protocol / MCP の `execute`（または `engine.execute`）から呼び
 | `midi.note_add` | ノートを追加（`start_ticks` はクリップ先頭基準） | `{clip, pitch, start_ticks, length_ticks?, velocity?}` |
 | `midi.note_edit` / `midi.note_delete` | ノートの編集（配列順 `index` 指定） / 削除（`indices` 一括可） | `{clip, index, ...}` / `{clip, indices}` |
 | `midi.notes_move` | 選択ノートを時間（ticks）や音程（semitones）で移動 | `{clip, indices, ticks?, semitones?}` |
-| `file.import_audio` / `file.import_midi` | 音声 / MIDI ファイルを新規トラックとして取り込み | `{path, at?}` |
+| `file.import_audio` / `file.import_midi` / `file.import_video` | 音声 / MIDI / 動画ファイルを新規トラックとして取り込み | `{path, at?}` |
 | `file.bounce_mix` | ミックス全体を WAV / AIFF / FLAC に書き出し | `{path, format?, start?, end?, ...}` |
 | `file.bounce_stems` | トラックごとにステム WAV を書き出し | `{dir, format?, start?, end?, ...}` |
