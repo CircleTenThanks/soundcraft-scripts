@@ -60,6 +60,13 @@ ColumnLayout {
                 onClicked: root.chordBridge.saveChordJson()
             }
 
+            Button {
+                enabled: !root.chordBridge.busy && root.chordBridge.durationSec > 0
+                highlighted: true
+                text: "マーカーに反映"
+                onClicked: root.chordBridge.applyToSoundCraftMarkers()
+            }
+
             Label {
                 font.pixelSize: 12
                 text: "ズーム:"
@@ -138,6 +145,12 @@ ColumnLayout {
                 }
 
                 Button {
+                    enabled: root.chordBridge.suspectCount > 0
+                    text: "次の要確認へ (⚠ " + root.chordBridge.suspectCount + "件)"
+                    onClicked: root.chordBridge.jumpToNextSuspect()
+                }
+
+                Button {
                     enabled: root.chordBridge.selectedSegmentIndex >= 0
                     text: "選択区間を2分割"
                     onClicked: root.chordBridge.splitSelectedSegment()
@@ -207,10 +220,11 @@ ColumnLayout {
                                 readonly property bool isLocked: Boolean(modelData.isLocked)
                                 readonly property bool isPredicted: Boolean(modelData.isPredicted)
                                 readonly property bool isSelected: segBlock.index === root.chordBridge.selectedSegmentIndex
+                                readonly property int suspectLevel: Number(modelData.suspectLevel || 0)
 
-                                border.color: isSelected ? "#ffffff" : (isLocked ? "#4caf50" : (isPredicted ? "#ffb300" : "#44485a"))
-                                border.width: isSelected ? 2 : 1
-                                color: isSelected ? "rgba(86, 156, 214, 0.78)" : (isLocked ? "rgba(46, 125, 80, 0.48)" : (isPredicted ? "rgba(180, 120, 40, 0.45)" : "rgba(62, 68, 88, 0.72)"))
+                                border.color: isSelected ? "#ffffff" : (suspectLevel >= 2 ? "#ef5350" : (suspectLevel === 1 ? "#ffa726" : (isPredicted ? "#ba68c8" : (isLocked ? "#4caf50" : "#44485a"))))
+                                border.width: isSelected ? 2 : (suspectLevel >= 2 ? 1.5 : 1)
+                                color: isSelected ? "rgba(66, 145, 215, 0.82)" : (suspectLevel >= 2 ? "rgba(198, 40, 40, 0.56)" : (suspectLevel === 1 ? "rgba(210, 125, 25, 0.48)" : (isPredicted ? "rgba(130, 50, 165, 0.46)" : (isLocked ? "rgba(46, 125, 80, 0.48)" : "rgba(62, 68, 88, 0.72)"))))
                                 height: chordTrackArea.height - 6
                                 radius: 4
                                 width: Math.max(10, ((modelData.endSec - modelData.startSec) / dur) * chordTrackArea.width - 2)
@@ -225,7 +239,7 @@ ColumnLayout {
                                     Label {
                                         color: "#c0c8dc"
                                         font.pixelSize: 9
-                                        text: segBlock.modelData.barLabel + (segBlock.isLocked ? " ✓" : (segBlock.isPredicted ? " ★" : ""))
+                                        text: segBlock.modelData.barLabel + (segBlock.suspectLevel >= 2 ? " ⚠" : (segBlock.suspectLevel === 1 ? " !" : (segBlock.isPredicted ? " ★" : (segBlock.isLocked ? " ✓" : ""))))
                                     }
 
                                     Label {
@@ -430,9 +444,19 @@ ColumnLayout {
 
                 Label {
                     Layout.fillWidth: true
+                    color: "#e65100"
+                    font.bold: true
+                    font.pixelSize: 11
+                    text: "⚠ 見直し推奨: " + root.chordBridge.selectedSegmentSuspectReason
+                    visible: root.chordBridge.selectedSegmentSuspectReason.length > 0
+                    wrapMode: Text.WordWrap
+                }
+
+                Label {
+                    Layout.fillWidth: true
                     color: "#666666"
                     font.pixelSize: 11
-                    text: "編集済み境界: " + (root.chordBridge.editedUntilIndex >= 0 ? ("区間 " + (root.chordBridge.editedUntilIndex + 1) + " まで保護中 (左側変更なし)") : "未設定") + "\n• 候補クリックで即時試聴、「適用」/ダブルクリックで確定します。"
+                    text: "編集済み境界: " + (root.chordBridge.editedUntilIndex >= 0 ? ("区間 " + (root.chordBridge.editedUntilIndex + 1) + " まで保護中") : "未設定") + "\n色凡例: 緑✓=確定 / 紫★=先読み / 赤⚠・橙!=要見直し"
                     wrapMode: Text.WordWrap
                 }
 

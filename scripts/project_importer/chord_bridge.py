@@ -19,9 +19,11 @@ from scripts.project_importer.chord_analyzer import (
     ChordSegment,
     _candidates_from_beat_scores,
     analyze_audio_chords,
+    apply_chords_to_soundcraft_markers,
     apply_edit_trend_ahead,
     chord_name_to_midi_pitches,
-    refresh_segment_candidates,
+    compute_chord_suspect_scores,
+    refresh_all_candidates_with_context,
 )
 from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track, _parse_tempo_events
 
@@ -51,6 +53,7 @@ class ChordAnalysisBridge(QObject):
 
     _tracksLoaded = Signal(list)
     _analysisDone = Signal(object, str)
+    _taskFinished = Signal()
 
     def __init__(
         self,
@@ -90,6 +93,12 @@ class ChordAnalysisBridge(QObject):
 
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
+        self._taskFinished.connect(self._on_task_finished)
+
+    @Slot()
+    def _on_task_finished(self) -> None:
+        self._busy = False
+        self.busyChanged.emit()
 
     @Slot(float)
     def _on_audio_pos(self, sec: float) -> None:
@@ -210,9 +219,22 @@ class ChordAnalysisBridge(QObject):
                     "barLabel": f"{bar_num}.{beat_in_bar}",
                     "isLocked": idx <= bound,
                     "isPredicted": bool(seg.predicted_by_edit and idx > bound),
+                    "suspectLevel": int(seg.suspect_level),
+                    "suspectReason": str(seg.suspect_reason),
                 }
             )
         return items
+
+    @Property(int, notify=selectionChanged)
+    def suspectCount(self) -> int:
+        if not self._result:
+            return 0
+        return sum(1 for s in self._result.segments if s.suspect_level > 0)
+
+    @Property(str, notify=selectionChanged)
+    def selectedSegmentSuspectReason(self) -> str:
+        seg = self._get_selected_segment()
+        return seg.suspect_reason if seg else ""
 
     @Property(int, notify=selectionChanged)
     def editedUntilIndex(self) -> int:
@@ -490,9 +512,8 @@ class ChordAnalysisBridge(QObject):
         predicted_count = 0
         if self._auto_predict_ahead:
             predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_segment_candidates(
-            self._result.segments, self._result.key_root_pc, self._result.key_mode
-        )
+        refresh_all_candidates_with_context(self._result)
+        compute_chord_suspect_scores(self._result)
         self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
@@ -515,6 +536,8 @@ class ChordAnalysisBridge(QObject):
         predicted_count = 0
         if self._auto_predict_ahead:
             predicted_count = len(apply_edit_trend_ahead(self._result))
+        refresh_all_candidates_with_context(self._result)
+        compute_chord_suspect_scores(self._result)
         self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
@@ -577,9 +600,8 @@ class ChordAnalysisBridge(QObject):
         predicted_count = 0
         if self._auto_predict_ahead:
             predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_segment_candidates(
-            self._result.segments, self._result.key_root_pc, self._result.key_mode
-        )
+        refresh_all_candidates_with_context(self._result)
+        compute_chord_suspect_scores(self._result)
         self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
@@ -616,9 +638,8 @@ class ChordAnalysisBridge(QObject):
         predicted_count = 0
         if self._auto_predict_ahead:
             predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_segment_candidates(
-            self._result.segments, self._result.key_root_pc, self._result.key_mode
-        )
+        refresh_all_candidates_with_context(self._result)
+        compute_chord_suspect_scores(self._result)
         self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
@@ -626,6 +647,21 @@ class ChordAnalysisBridge(QObject):
         if predicted_count > 0:
             msg += f"（結合傾向から右側 {predicted_count} 区間を先読み更新）"
         self._log_cb(msg)
+
+    @Slot()
+    def jumpToNextSuspect(self) -> None:
+        """要確認 (⚠) と判定された次の区間へ移動し、再生位置も合わせて試聴する。"""
+        if not self._result or not self._result.segments:
+            return
+        n = len(self._result.segments)
+        start = self._selected_segment_index + 1
+        for offset in range(n):
+            idx = (start + offset) % n
+            if self._result.segments[idx].suspect_level > 0:
+                self.selectSegment(idx)
+                self.seekTo(self._result.segments[idx].start_sec)
+                return
+        self._log_cb("要確認と判定された区間はありません。")
 
     @Slot(float)
     def seekTo(self, sec: float) -> None:
@@ -655,3 +691,30 @@ class ChordAnalysisBridge(QObject):
         out_path = WORK_DIR / f"chords_{stem}.json"
         saved = self._result.save_json(out_path)
         self._log_cb(f"確定コード進行を保存しました: {saved}")
+
+    @Slot()
+    def applyToSoundCraftMarkers(self) -> None:
+        """確定コード進行を SoundCraft のマーカールーラー (Markers 2) へ反映する。"""
+        if self._busy or not self._result:
+            return
+        result = self._result
+        port = int(self._get_port())
+        self._busy = True
+        self.busyChanged.emit()
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                apply_chords_to_soundcraft_markers(
+                    client,
+                    result,
+                    ruler=2,
+                    clear_existing=True,
+                    log_cb=self._log_cb,
+                )
+            except (ValueError, SoundCraftError, OSError) as exc:
+                self._log_cb(f"マーカー反映エラー: {exc}")
+            finally:
+                self._taskFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()

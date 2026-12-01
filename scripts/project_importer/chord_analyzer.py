@@ -11,6 +11,7 @@ from typing import Any
 import librosa
 import numpy as np
 
+from scripts.common.soundcraft_client import SoundCraftClient
 from scripts.project_importer.tempo_analyzer import _extract_waveform_peaks
 from scripts.project_importer.track_sync import _beats_to_sample
 
@@ -108,7 +109,10 @@ class ChordSegment:
     was_merged: bool = False
     original_span_beats: int = 0
     merged_from_originals: list[str] = field(default_factory=list)
+    suspect_level: int = 0  # 0: 正常, 1: やや注意, 2: 要確認
+    suspect_reason: str = ""
     detected_candidates: list[ChordCandidate] = field(default_factory=list)
+    base_detected_candidates: list[ChordCandidate] = field(default_factory=list)
     proximity_candidates: list[ChordCandidate] = field(default_factory=list)
     cof_candidates: list[ChordCandidate] = field(default_factory=list)
     cadence_candidates: list[ChordCandidate] = field(default_factory=list)
@@ -118,6 +122,8 @@ class ChordSegment:
             self.original_chord = self.chord
         if self.original_span_beats <= 0:
             self.original_span_beats = max(1, self.end_beat - self.start_beat)
+        if not self.base_detected_candidates and self.detected_candidates:
+            self.base_detected_candidates = list(self.detected_candidates)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -805,7 +811,7 @@ def analyze_audio_chords(
 
     refresh_segment_candidates(segments, key_root, key_mode)
 
-    return ChordAnalysisResult(
+    result = ChordAnalysisResult(
         audio_path=str(path),
         duration_sec=duration_sec,
         key_name=key_name,
@@ -818,6 +824,8 @@ def analyze_audio_chords(
         segments=segments,
         beat_top_scores=beat_top_scores,
     )
+    compute_chord_suspect_scores(result)
+    return result
 
 
 def _candidates_from_beat_scores(
@@ -1087,3 +1095,203 @@ def apply_edit_trend_ahead(result: ChordAnalysisResult) -> list[int]:
     if changed_indices:
         refresh_segment_candidates(segments, result.key_root_pc, result.key_mode)
     return sorted(changed_indices)
+
+
+def apply_chords_to_soundcraft_markers(
+    client: SoundCraftClient,
+    result: ChordAnalysisResult,
+    *,
+    ruler: int = 2,
+    clear_existing: bool = True,
+    log_cb: Any = None,
+) -> int:
+    """確定コード進行を SoundCraft のマーカールーラー (Markers 2) および調へ反映する。"""
+
+    def log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    if not result.segments:
+        raise ValueError("反映するコード区間がありません。")
+
+    if client.ensure_connected():
+        log(f"SoundCraft を起動しました (port={client.port})")
+
+    session = client.session_inspect("full")
+    sample_rate = int(session.get("sample_rate", 48000))
+
+    if clear_existing:
+        existing = [
+            m
+            for m in session.get("markers", [])
+            if isinstance(m, dict) and int(m.get("ruler", 1)) == int(ruler)
+        ]
+        for m in existing:
+            mid = m.get("id")
+            if mid is not None:
+                client.execute("markers.delete", {"id": int(mid)})
+        if existing:
+            log(f"既存の Markers {ruler} マーカー {len(existing)} 件を削除しました。")
+
+    # 調 (Key Signature) をセッション先頭へ反映
+    client.execute("event.add_key_change", {"key": result.key_name, "at": 0})
+    log(f"キーシグネチャ「{result.key_name}」をセッションへ反映しました。")
+
+    added = 0
+    for seg in result.segments:
+        at_samples = max(0, round(seg.start_sec * sample_rate))
+        client.execute(
+            "markers.add",
+            {
+                "name": seg.chord,
+                "at": at_samples,
+                "kind": "marker",
+                "ruler": int(ruler),
+            },
+        )
+        added += 1
+
+    log(f"Markers {ruler} へ {added} 件のコードマーカーを配置しました。")
+    return added
+
+
+def compute_chord_suspect_scores(result: ChordAnalysisResult) -> None:
+    """全体の編集統計・音響乖離・調逸脱から各区間の要確認レベル (0/1/2) と理由を更新する。"""
+    segments = result.segments
+    if not segments:
+        return
+
+    # 全体で「元の検出コード -> 変更後コード」の修正実績を集計する
+    override_counts: dict[str, dict[str, int]] = {}
+    unchanged_confirmed: dict[str, int] = {}
+    bound = result.edited_until_index
+
+    for i, seg in enumerate(segments):
+        orig = seg.original_chord or seg.chord
+        if seg.chord != orig and not seg.predicted_by_edit:
+            override_counts.setdefault(orig, {})
+            override_counts[orig][seg.chord] = override_counts[orig].get(seg.chord, 0) + 1
+        elif i <= bound and seg.chord == orig:
+            unchanged_confirmed[orig] = unchanged_confirmed.get(orig, 0) + 1
+
+    # 進行の孤立判定用: 全体の (prev, cur) 出現回数
+    bigram_total: dict[tuple[str, str], int] = {}
+    for i in range(1, len(segments)):
+        pair = (segments[i - 1].chord, segments[i].chord)
+        bigram_total[pair] = bigram_total.get(pair, 0) + 1
+
+    for i, seg in enumerate(segments):
+        orig = seg.original_chord or seg.chord
+        risk = 0.0
+        reasons: list[str] = []
+
+        # 1. 他区間（特に後半）での修正傾向との矛盾チェック
+        if seg.chord == orig and orig in override_counts:
+            best_alt, alt_cnt = max(override_counts[orig].items(), key=lambda x: x[1])
+            keep_cnt = unchanged_confirmed.get(orig, 0)
+            if alt_cnt >= 1 and alt_cnt >= keep_cnt * 0.5:
+                risk += 0.55 if alt_cnt >= 2 or keep_cnt <= 1 else 0.35
+                reasons.append(f"他区間では「{best_alt}」へ修正されています ({alt_cnt}回)")
+
+        # 2. 音響検出候補との乖離チェック（純粋な初回音響スコア base_detected_candidates 基準）
+        raw_cands = seg.base_detected_candidates or seg.detected_candidates
+        if raw_cands:
+            top_cand = raw_cands[0]
+            audio_map = {c.chord: float(c.score) for c in raw_cands}
+            cur_score = audio_map.get(seg.chord, 0.0)
+            gap = float(top_cand.score) - cur_score
+            if gap >= 0.14 or cur_score == 0.0:
+                # 未修正のまま残っている場合はより強く警告
+                risk += 0.45 if seg.chord == orig else 0.20
+                reasons.append(f"音響候補トップ「{top_cand.chord}」と乖離があります")
+
+        # 3. 調（ダイアトニック）からの孤立チェック
+        r_pc, suf, _ = parse_chord_full(seg.chord)
+        is_in_key = _is_diatonic_chord(
+            r_pc, suf, result.key_root_pc, result.key_mode
+        ) or _is_secondary_dominant(r_pc, suf, result.key_root_pc, result.key_mode)
+        if not is_in_key:
+            prev_ok = i > 0 and bigram_total.get((segments[i - 1].chord, seg.chord), 0) >= 2
+            next_ok = (
+                i + 1 < len(segments)
+                and bigram_total.get((seg.chord, segments[i + 1].chord), 0) >= 2
+            )
+            if not prev_ok and not next_ok:
+                risk += 0.30
+                reasons.append(f"調 ({result.key_name}) のダイアトニック外の孤立コードです")
+
+        if risk >= 0.50:
+            seg.suspect_level = 2
+        elif risk >= 0.28:
+            seg.suspect_level = 1
+        else:
+            seg.suspect_level = 0
+        seg.suspect_reason = " / ".join(reasons)
+
+
+def refresh_all_candidates_with_context(result: ChordAnalysisResult) -> None:
+    """全体の編集実績・前後進行傾向を反映し、全区間の候補リスト (Detected 含む) を最新化する。"""
+    segments = result.segments
+    if not segments:
+        return
+
+    override_counts: dict[str, dict[str, int]] = {}
+    bigram: dict[str, dict[str, int]] = {}
+    trigram: dict[tuple[str, str], dict[str, int]] = {}
+
+    for i, seg in enumerate(segments):
+        orig = seg.original_chord or seg.chord
+        if seg.chord != orig and not seg.predicted_by_edit:
+            override_counts.setdefault(orig, {})
+            override_counts[orig][seg.chord] = override_counts[orig].get(seg.chord, 0) + 1
+        if i >= 1:
+            p1 = segments[i - 1].chord
+            bigram.setdefault(p1, {})
+            bigram[p1][seg.chord] = bigram[p1].get(seg.chord, 0) + 1
+        if i >= 2:
+            key2 = (segments[i - 2].chord, segments[i - 1].chord)
+            trigram.setdefault(key2, {})
+            trigram[key2][seg.chord] = trigram[key2].get(seg.chord, 0) + 1
+
+    for i, seg in enumerate(segments):
+        orig = seg.original_chord or seg.chord
+        base_cands = seg.base_detected_candidates or seg.detected_candidates
+        if not seg.base_detected_candidates and base_cands:
+            seg.base_detected_candidates = list(base_cands)
+
+        score_map: dict[str, float] = {c.chord: float(c.score) for c in base_cands}
+
+        # 他区間での修正実績があるコードを候補へ注入・加点
+        ov_map = override_counts.get(orig, {})
+        ov_total = sum(ov_map.values())
+        if ov_total > 0:
+            for alt_chord, cnt in ov_map.items():
+                ratio = cnt / float(ov_total)
+                base_sc = score_map.get(alt_chord, 0.80)
+                score_map[alt_chord] = min(1.0, max(base_sc, 0.80) + 0.18 * ratio)
+
+        # 前後コードからの 2-gram / 3-gram 進行候補を注入・加点
+        p1 = segments[i - 1].chord if i >= 1 else None
+        p2 = segments[i - 2].chord if i >= 2 else None
+        if p1 and p1 in bigram:
+            bi_map = bigram[p1]
+            bi_tot = sum(bi_map.values())
+            for cand, cnt in bi_map.items():
+                if cnt >= 1:
+                    base_sc = score_map.get(cand, 0.72)
+                    score_map[cand] = min(1.0, base_sc + 0.08 * (cnt / float(bi_tot)))
+        if p1 and p2 and (p2, p1) in trigram:
+            tri_map = trigram[(p2, p1)]
+            tri_tot = sum(tri_map.values())
+            for cand, cnt in tri_map.items():
+                if cnt >= 1:
+                    base_sc = score_map.get(cand, 0.76)
+                    score_map[cand] = min(1.0, base_sc + 0.14 * (cnt / float(tri_tot)))
+
+        ranked = sorted(score_map.items(), key=lambda x: x[1], reverse=True)[:10]
+        seg.detected_candidates = [
+            ChordCandidate(chord=cname, score=round(sc, 3), category="detected")
+            for cname, sc in ranked
+        ]
+
+    refresh_segment_candidates(segments, result.key_root_pc, result.key_mode)
