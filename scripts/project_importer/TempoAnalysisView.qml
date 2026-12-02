@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../common/components"
 
 ColumnLayout {
     id: root
@@ -205,73 +206,23 @@ ColumnLayout {
         Layout.fillWidth: true
         title: "クリック音付き試聴 & SoundCraft 反映"
 
-        Flow {
+        PlaybackTransportBar {
             anchors.fill: parent
-            spacing: 10
-
-            Button {
-                enabled: root.tempoBridge.durationSec > 0
-                text: root.tempoBridge.playing ? "停止 (Space)" : "再生 (Space)"
-                onClicked: root.tempoBridge.togglePlayback()
-            }
-
-            Label {
-                font.family: Qt.platform.os === "osx" ? "Menlo" : "monospace"
-                padding: 4
-                text: root.formatTime(root.tempoBridge.playheadSec) + " / " + root.formatTime(root.tempoBridge.durationSec)
-            }
-
-            RowLayout {
-                spacing: 6
-
-                Label {
-                    text: "オーディオ:"
-                }
-
-                Slider {
-                    id: musicVolSlider
-
-                    Layout.preferredWidth: 85
-                    from: 0.0
-                    to: 1.0
-                    value: root.tempoBridge.musicVolume
-                    onMoved: root.tempoBridge.musicVolume = musicVolSlider.value
-                }
-
-                CheckBox {
-                    id: musicMuteCheck
-
-                    checked: root.tempoBridge.musicMuted
-                    text: "ミュート"
-                    onToggled: root.tempoBridge.musicMuted = musicMuteCheck.checked
-                }
-            }
-
-            RowLayout {
-                spacing: 6
-
-                Label {
-                    text: "クリック:"
-                }
-
-                Slider {
-                    id: clickVolSlider
-
-                    Layout.preferredWidth: 85
-                    from: 0.0
-                    to: 1.0
-                    value: root.tempoBridge.clickVolume
-                    onMoved: root.tempoBridge.clickVolume = clickVolSlider.value
-                }
-
-                CheckBox {
-                    id: clickMuteCheck
-
-                    checked: root.tempoBridge.clickMuted
-                    text: "ミュート"
-                    onToggled: root.tempoBridge.clickMuted = clickMuteCheck.checked
-                }
-            }
+            clickMuted: root.tempoBridge.clickMuted
+            clickVolume: root.tempoBridge.clickVolume
+            durationSec: root.tempoBridge.durationSec
+            musicMuted: root.tempoBridge.musicMuted
+            musicVolume: root.tempoBridge.musicVolume
+            playheadSec: root.tempoBridge.playheadSec
+            playing: root.tempoBridge.playing
+            onClickMuteToggled: checked => root.tempoBridge.clickMuted = checked
+            onClickVolumeMoved: value => root.tempoBridge.clickVolume = value
+            onMusicMuteToggled: checked => root.tempoBridge.musicMuted = checked
+            onMusicVolumeMoved: value => root.tempoBridge.musicVolume = value
+            onSeekToStartRequested: root.tempoBridge.seekToStart()
+            onStepBarRequested: delta => root.tempoBridge.stepBar(delta)
+            onStopPlaybackRequested: root.tempoBridge.stopPlayback()
+            onTogglePlaybackRequested: root.tempoBridge.togglePlayback()
 
             Button {
                 enabled: !root.tempoBridge.busy && root.tempoBridge.durationSec > 0

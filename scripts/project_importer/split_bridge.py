@@ -38,11 +38,13 @@ class HandSplitBridge(QObject):
         self,
         log_callback: Any,
         get_port_callback: Any,
+        ui_log_callback: Any = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
+        self._log_ui_cb = ui_log_callback
 
         self._tracks: list[dict[str, Any]] = []
         self._track_labels: list[str] = ["(MIDIトラック未取得)"]
@@ -400,11 +402,16 @@ class HandSplitBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _log_ui(self, control: str, detail: str = "") -> None:
+        if self._log_ui_cb is not None:
+            self._log_ui_cb("左右手分離", control, detail)
+
     @Slot()
     def loadAndAnalyze(self) -> None:
         """選択トラックのノートを SoundCraft から読み込み、左右手分離を実行する。"""
         if self._busy:
             return
+        self._log_ui("loadAndAnalyze")
         if not self._tracks:
             self._log_cb("エラー: 先に「トラック一覧を更新」で MIDI トラックを取得してください。")
             return
@@ -448,6 +455,7 @@ class HandSplitBridge(QObject):
         )
         target.hand = "LH" if target.hand == "RH" else "RH"
         target.overridden = True
+        self._log_ui("toggleNoteAt", f"pitch={target.pitch},hand={target.hand}")
         self._refresh_warnings_and_summary()
 
     @Slot(int, int, str)
@@ -465,6 +473,7 @@ class HandSplitBridge(QObject):
                 n.hand = hand_val
                 n.overridden = True
                 changed += 1
+        self._log_ui("assignBarRange", f"bars={start_bar}-{end_bar},hand={hand_val}")
         self._log_cb(
             f"小節 {start_bar}〜{end_bar} の {changed} ノートを {hand_val} に変更しました。"
         )
@@ -475,6 +484,7 @@ class HandSplitBridge(QObject):
         """手動修正をすべて解除し、アルゴリズムによる自動分離へ戻す。"""
         if self._plan is None or not self._plan.notes:
             return
+        self._log_ui("resetOverrides")
         self._plan.notes = [replace(n, overridden=False) for n in self._plan.notes]
         self._recompute_local()
         self._log_cb("手動の左右手変更をリセットして自動再分離しました。")
@@ -484,6 +494,7 @@ class HandSplitBridge(QObject):
         """分離結果を RH / LH の 2 トラックとして SoundCraft へ反映する。"""
         if self._busy or self._plan is None:
             return
+        self._log_ui("applySplitToSoundCraft")
 
         self._busy = True
         self.busyChanged.emit()

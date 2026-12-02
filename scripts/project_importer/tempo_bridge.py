@@ -43,12 +43,14 @@ class TempoAnalysisBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         get_flac_callback: Any,
+        ui_log_callback: Any = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._get_flac = get_flac_callback
+        self._log_ui_cb = ui_log_callback
 
         self._audio_tracks: list[dict[str, Any]] = []
         self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
@@ -396,11 +398,16 @@ class TempoAnalysisBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _log_ui(self, control: str, detail: str = "") -> None:
+        if self._log_ui_cb is not None:
+            self._log_ui_cb("音声テンポ解析", control, detail)
+
     @Slot()
     def analyzeFlac(self) -> None:
         """選択中のオーディオトラック（またはローカル音声ファイル）からテンポ・波形を解析する。"""
         if self._busy:
             return
+        self._log_ui("analyzeFlac")
 
         selected_track = (
             self._audio_tracks[self._selected_audio_track_index]
@@ -478,6 +485,7 @@ class TempoAnalysisBridge(QObject):
         if not self._beat_times:
             self._log_cb("エラー: 先に FLAC の読み込み／テンポ解析を行ってください。")
             return
+        self._log_ui("addMarkerAtPlayhead", f"sec={self._playhead_sec:.2f}")
 
         downbeat_indices = list(range(0, len(self._beat_times), self._ts_numerator))
         if not downbeat_indices:
@@ -527,6 +535,7 @@ class TempoAnalysisBridge(QObject):
         idx = self._selected_marker_index
         if idx <= 0 or idx >= len(self._markers) or self._markers[idx].is_locked:
             return
+        self._log_ui("removeSelectedMarker", f"idx={idx}")
         removed = self._markers.pop(idx)
         self._selected_marker_index = max(0, idx - 1)
         self._sync_marker_times()
@@ -642,6 +651,7 @@ class TempoAnalysisBridge(QObject):
         idx = self._selected_marker_index
         if not (0 <= idx < len(self._markers)):
             return
+        self._log_ui("detectSelectedMarkerTempo", f"marker={idx}")
         if not self._raw_beat_times:
             self._log_cb("エラー: 先に FLAC 解析を実行してください。")
             return
@@ -661,11 +671,45 @@ class TempoAnalysisBridge(QObject):
 
     @Slot()
     def togglePlayback(self) -> None:
-        """クリック音付き試聴の再生・停止を切り替える。"""
+        """クリック音付き試聴の再生・一時停止を切り替える。"""
+        self._log_ui("togglePlayback", f"playing={not self._playing},sec={self._playhead_sec:.2f}")
         if self._playing:
             self._player.stop()
         else:
             self._player.play()
+
+    @Slot()
+    def stopPlayback(self) -> None:
+        """試聴を停止し、再生位置を先頭へ戻す。"""
+        self._log_ui("stopPlayback")
+        if self._playing:
+            self._player.stop()
+        self.seekTo(0.0)
+
+    @Slot()
+    def seekToStart(self) -> None:
+        """再生位置を先頭（0.0s）へ戻す。"""
+        self._log_ui("seekToStart")
+        self.seekTo(0.0)
+
+    @Slot(int)
+    def stepBar(self, delta: int) -> None:
+        """現在位置から指定小節数（+1 / -1 等）だけ前後へ移動する。"""
+        self._log_ui("stepBar", f"delta={delta}")
+        bpb = max(1, int(self._ts_numerator))
+        if self._beat_times:
+            downbeats = [self._beat_times[i] for i in range(0, len(self._beat_times), bpb)]
+            if downbeats:
+                cur_bar = 0
+                for bi, t in enumerate(downbeats):
+                    if t <= self._playhead_sec + 0.08:
+                        cur_bar = bi
+                    else:
+                        break
+                target_bar = max(0, min(len(downbeats) - 1, cur_bar + int(delta)))
+                self.seekTo(downbeats[target_bar])
+                return
+        self.seekTo(self._playhead_sec + float(delta) * 2.0)
 
     @Slot(float)
     def seekTo(self, sec: float) -> None:
@@ -679,6 +723,7 @@ class TempoAnalysisBridge(QObject):
         """テンポマーカー列を SoundCraft のテンポトラックへ反映する。"""
         if self._busy:
             return
+        self._log_ui("applyTempoTrackToSoundCraft", f"markers={len(self._markers)}")
         if not self._markers:
             self._log_cb("エラー: 反映するテンポマーカーがありません。")
             return

@@ -34,11 +34,13 @@ class TrackSyncBridge(QObject):
         self,
         log_callback: Any,
         get_port_callback: Any,
+        ui_log_callback: Any = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
+        self._log_ui_cb = ui_log_callback
 
         self._tracks: list[dict[str, Any]] = []
         self._track_labels: list[str] = ["(トラック未取得)"]
@@ -201,17 +203,26 @@ class TrackSyncBridge(QObject):
     def _selected_targets(self) -> list[dict[str, Any]]:
         return [item for item in self._target_track_items if item.get("checked")]
 
+    def _log_ui(self, control: str, detail: str = "") -> None:
+        if self._log_ui_cb is not None:
+            self._log_ui_cb("トラック同期", control, detail)
+
     @Slot(int, bool)
     def setTargetTrackChecked(self, index: int, checked: bool) -> None:
         """調整対象トラックのチェック状態を更新する。"""
         if 0 <= index < len(self._target_track_items):
             self._target_track_items[index]["checked"] = bool(checked)
+            self._log_ui(
+                "setTargetTrackChecked",
+                f"track={self._target_track_items[index].get('name', index)},checked={checked}",
+            )
 
     @Slot()
     def refreshTracks(self) -> None:
         """SoundCraft から現在のセッションのトラック一覧を取得する。"""
         if self._busy:
             return
+        self._log_ui("refreshTracks")
         port = int(self._get_port())
 
         def worker() -> None:
@@ -241,6 +252,7 @@ class TrackSyncBridge(QObject):
         """選択された調整対象トラック群の全 MIDI ノートを指定倍率へ変換する。"""
         if self._busy or not self._tracks:
             return
+        self._log_ui("scaleTargetNotes", f"mode={self._scale_mode_index}")
         if self._scale_mode_index == 0:
             self._log_cb("倍率が「そのまま (1.0x)」のためノート変換をスキップしました。")
             return
@@ -287,6 +299,7 @@ class TrackSyncBridge(QObject):
         """調整対象トラック群をミックスして 1 拍ごとの類似度計測を実行する。"""
         if self._busy:
             return
+        self._log_ui("analyzeSync")
         if not self._tracks:
             self._log_cb("エラー: 先に「トラック一覧を更新」でトラックを取得してください。")
             return

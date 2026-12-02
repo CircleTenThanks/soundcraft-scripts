@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.project_importer.audio_preview import (
@@ -14,16 +14,25 @@ from scripts.project_importer.audio_preview import (
     ChordPreviewPlayer,
 )
 from scripts.project_importer.chord_analyzer import (
+    EDITOR_ROOTS,
+    EDITOR_TENSIONS,
+    EDITOR_TYPES,
     ChordAnalysisResult,
-    ChordCandidate,
     ChordSegment,
     _candidates_from_beat_scores,
     analyze_audio_chords,
     apply_chords_to_soundcraft_markers,
     apply_edit_trend_ahead,
+    beat_to_sec,
+    build_chord_name_from_parts,
     chord_name_to_midi_pitches,
+    chord_preview_midi_notes,
     compute_chord_suspect_scores,
+    parse_chord_to_editor_parts,
+    recommend_next_chords_from_context,
     refresh_all_candidates_with_context,
+    restore_chords_from_soundcraft,
+    sec_to_beat,
 )
 from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track, _parse_tempo_events
 
@@ -39,6 +48,21 @@ def _candidate_bar_color(score: float) -> str:
     return "#e29878"
 
 
+def _format_beat_label(beat_pos: float, bpb: int) -> str:
+    """小数拍位置から小節.拍ラベル（例: '8.3', '8.3.5'）を生成する。"""
+    safe_bpb = max(1, int(bpb))
+    rounded = round(float(beat_pos) * 12.0) / 12.0
+    bar_num = int(rounded // safe_bpb) + 1
+    rem = rounded - int(rounded // safe_bpb) * safe_bpb
+    whole_b = int(rem + 1e-4)
+    frac = rem - whole_b
+    beat_in_bar = whole_b + 1
+    if frac > 0.05:
+        frac_str = f"{frac:.2f}".lstrip("0").rstrip("0")
+        return f"{bar_num}.{beat_in_bar}{frac_str}"
+    return f"{bar_num}.{beat_in_bar}"
+
+
 class ChordAnalysisBridge(QObject):
     """コード検出・共通ルーラー連動コードトラック・候補試聴を仲介するブリッジ。"""
 
@@ -48,6 +72,8 @@ class ChordAnalysisBridge(QObject):
     segmentsChanged = Signal()
     selectionChanged = Signal()
     assistantTabChanged = Signal()
+    splitModeChanged = Signal()
+    editorChanged = Signal()
     playbackChanged = Signal()
     busyChanged = Signal()
 
@@ -60,12 +86,14 @@ class ChordAnalysisBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         get_flac_callback: Any,
+        ui_log_callback: Any = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._get_flac = get_flac_callback
+        self._log_ui_cb = ui_log_callback
 
         self._audio_tracks: list[dict[str, Any]] = []
         self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
@@ -73,8 +101,18 @@ class ChordAnalysisBridge(QObject):
 
         self._result: ChordAnalysisResult | None = None
         self._selected_segment_index = -1
-        self._assistant_tab_index = 0  # 0: Detected, 1: Proximity, 2: Circle of Fifths, 3: List
+        self._assistant_tab_index = 0  # 0: Detected, 1: Editor, 2: Chord Assistant
         self._auto_predict_ahead = True
+
+        self._split_mode = False
+        self._split_snap_div = 2  # 1: 1拍, 2: 1/2拍(付点用), 3: 1/3拍(3連), 4: 1/4拍
+
+        self._editor_root_index = 0
+        self._editor_type_index = 0
+        self._editor_tensions: list[str] = []
+        self._editor_bass_index = 0
+        self._editor_history: list[dict[str, Any]] = []
+        self._editor_history_pos = -1
 
         self._playhead_sec = 0.0
         self._playing = False
@@ -149,9 +187,12 @@ class ChordAnalysisBridge(QObject):
 
         self._result = result
         self._selected_segment_index = 0 if result.segments else -1
+        if result.segments:
+            self._sync_editor_from_chord(result.segments[0].chord)
         try:
-            self._audio_player.load_audio(target_path, result.beat_times)
-            self._rebuild_chord_overlay()
+            if target_path and Path(target_path).is_file():
+                self._audio_player.load_audio(target_path, result.beat_times)
+                self._rebuild_chord_overlay()
         except Exception as exc:
             self._log_cb(f"警告: 試聴用オーディオ読み込みに失敗しました: {exc}")
 
@@ -231,16 +272,16 @@ class ChordAnalysisBridge(QObject):
         bound = self._result.edited_until_index
         items: list[dict[str, Any]] = []
         for idx, seg in enumerate(self._result.segments):
-            bar_num = (seg.start_beat // bpb) + 1
-            beat_in_bar = (seg.start_beat % bpb) + 1
             items.append(
                 {
                     "index": idx,
                     "startSec": seg.start_sec,
                     "endSec": seg.end_sec,
+                    "startBeat": seg.start_beat,
+                    "endBeat": seg.end_beat,
                     "chord": seg.chord,
                     "confidence": seg.confidence,
-                    "barLabel": f"{bar_num}.{beat_in_bar}",
+                    "barLabel": _format_beat_label(seg.start_beat, bpb),
                     "isLocked": idx <= bound,
                     "isPredicted": bool(seg.predicted_by_edit and idx > bound),
                     "suspectLevel": int(seg.suspect_level),
@@ -290,9 +331,85 @@ class ChordAnalysisBridge(QObject):
         if seg is None or not self._result:
             return "区間未選択"
         bpb = max(1, self._result.beats_per_bar)
-        bar_num = (seg.start_beat // bpb) + 1
-        beat_in_bar = (seg.start_beat % bpb) + 1
-        return f"小節 {bar_num}.{beat_in_bar} ({seg.start_sec:.2f}s 〜 {seg.end_sec:.2f}s)"
+        start_lbl = _format_beat_label(seg.start_beat, bpb)
+        return f"小節 {start_lbl} ({seg.start_sec:.2f}s 〜 {seg.end_sec:.2f}s)"
+
+    @Property(bool, notify=splitModeChanged)
+    def splitMode(self) -> bool:
+        return self._split_mode
+
+    @splitMode.setter
+    def splitMode(self, value: bool) -> None:
+        val = bool(value)
+        if self._split_mode != val:
+            self._split_mode = val
+            self._log_ui("splitMode", f"enabled={val}")
+            self.splitModeChanged.emit()
+
+    @Property(int, notify=splitModeChanged)
+    def splitSnapDiv(self) -> int:
+        return self._split_snap_div
+
+    @splitSnapDiv.setter
+    def splitSnapDiv(self, value: int) -> None:
+        v = int(value) if int(value) in {1, 2, 3, 4} else 2
+        if self._split_snap_div != v:
+            self._split_snap_div = v
+            self._log_ui("splitSnapDiv", f"div={v}")
+            self.splitModeChanged.emit()
+
+    @Property(str, constant=True)
+    def workDirUrl(self) -> str:
+        """FileDialog 初期ディレクトリ用の work/ フォルダ URL を返す。"""
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        return QUrl.fromLocalFile(str(WORK_DIR)).toString()
+
+    @Property("QStringList", constant=True)
+    def editorRoots(self) -> list[str]:
+        return list(EDITOR_ROOTS)
+
+    @Property("QStringList", constant=True)
+    def editorTypes(self) -> list[str]:
+        return list(EDITOR_TYPES)
+
+    @Property("QStringList", constant=True)
+    def editorTensions(self) -> list[str]:
+        return list(EDITOR_TENSIONS)
+
+    @Property(int, notify=editorChanged)
+    def editorRootIndex(self) -> int:
+        return self._editor_root_index
+
+    @Property(int, notify=editorChanged)
+    def editorTypeIndex(self) -> int:
+        return self._editor_type_index
+
+    @Property("QStringList", notify=editorChanged)
+    def editorTensionsSelection(self) -> list[str]:
+        return list(self._editor_tensions)
+
+    @Property(int, notify=editorChanged)
+    def editorBassIndex(self) -> int:
+        return self._editor_bass_index
+
+    @Property(str, notify=editorChanged)
+    def editorChordName(self) -> str:
+        r = EDITOR_ROOTS[self._editor_root_index % len(EDITOR_ROOTS)]
+        t = EDITOR_TYPES[self._editor_type_index % len(EDITOR_TYPES)]
+        b = EDITOR_ROOTS[self._editor_bass_index % len(EDITOR_ROOTS)]
+        return build_chord_name_from_parts(r, t, self._editor_tensions, b)
+
+    @Property("QVariantList", notify=editorChanged)
+    def editorPreviewNotes(self) -> list[int]:
+        return chord_preview_midi_notes(self.editorChordName)
+
+    @Property(bool, notify=editorChanged)
+    def editorCanUndo(self) -> bool:
+        return self._editor_history_pos > 0
+
+    @Property(bool, notify=editorChanged)
+    def editorCanRedo(self) -> bool:
+        return 0 <= self._editor_history_pos < len(self._editor_history) - 1
 
     @Property(int, notify=assistantTabChanged)
     def assistantTabIndex(self) -> int:
@@ -300,7 +417,7 @@ class ChordAnalysisBridge(QObject):
 
     @assistantTabIndex.setter
     def assistantTabIndex(self, value: int) -> None:
-        if value in {0, 1, 2, 3} and self._assistant_tab_index != value:
+        if value in {0, 1, 2} and self._assistant_tab_index != value:
             self._assistant_tab_index = value
             self.assistantTabChanged.emit()
 
@@ -308,20 +425,18 @@ class ChordAnalysisBridge(QObject):
     def currentCandidates(self) -> list[dict[str, Any]]:
         """現在の選択区間・現在のタブに応じた候補リストを返す。"""
         seg = self._get_selected_segment()
-        if seg is None:
+        if seg is None or not self._result:
             return []
-        source_map: dict[int, list[ChordCandidate]] = {
-            0: seg.detected_candidates,
-            1: seg.proximity_candidates,
-            2: seg.cof_candidates,
-            3: seg.cadence_candidates,
-        }
-        cands = source_map.get(self._assistant_tab_index, seg.detected_candidates)
+        if self._assistant_tab_index == 2:
+            cands = recommend_next_chords_from_context(self._result, self._selected_segment_index)
+        else:
+            cands = seg.detected_candidates
         return [
             {
                 "chord": c.chord,
                 "score": c.score,
                 "barColor": _candidate_bar_color(c.score),
+                "reason": c.reason,
             }
             for c in cands
         ]
@@ -459,11 +574,54 @@ class ChordAnalysisBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _log_ui(self, control: str, detail: str = "") -> None:
+        if self._log_ui_cb is not None:
+            self._log_ui_cb("コード検出", control, detail)
+
+    def _resolve_session_audio_for_chord(
+        self,
+        client: SoundCraftClient,
+        selected_track: dict[str, Any] | None,
+        fallback_path: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """対象オーディオトラックまたはローカル音声のパスを解決する。"""
+        if selected_track is None:
+            return fallback_path, None
+        tid = int(selected_track["id"])
+        client.ensure_connected()
+        session = client.session_inspect("full")
+        tracks = {int(t["id"]): t for t in session.get("tracks", []) if "id" in t}
+        sources = {int(s["id"]): s for s in session.get("sources", []) if "id" in s}
+        tr = tracks.get(tid)
+        resolved: Path | None = None
+        if tr is not None:
+            clips = tr.get("clips", [])
+            if (
+                len(clips) == 1
+                and int(clips[0].get("start", 0)) == 0
+                and int(clips[0].get("offset", 0)) == 0
+            ):
+                src_id = clips[0].get("source")
+                if src_id is not None and int(src_id) in sources:
+                    cand = Path(str(sources[int(src_id)]["path"]))
+                    if cand.is_file():
+                        resolved = cand
+        if resolved is None:
+            resolved = _bounce_single_track(
+                client,
+                tid,
+                WORK_DIR / f"chord_track_{tid}.wav",
+                session,
+                log_cb=self._log_cb,
+            )
+        return str(resolved), session
+
     @Slot()
     def analyzeChords(self) -> None:
         """選択中オーディオトラック（またはローカル音声）のコードを自動検出する。"""
         if self._busy:
             return
+        self._log_ui("analyzeChords")
         selected_track = (
             self._audio_tracks[self._selected_audio_track_index]
             if 0 <= self._selected_audio_track_index < len(self._audio_tracks)
@@ -489,41 +647,16 @@ class ChordAnalysisBridge(QObject):
             beats_per_bar = 4
             try:
                 if selected_track is not None:
-                    tid = int(selected_track["id"])
                     client = SoundCraftClient(port=port)
-                    client.ensure_connected()
-                    session = client.session_inspect("full")
-                    sample_rate = int(session.get("sample_rate", 48000))
-                    tempo_events = _parse_tempo_events(session)
-                    meters = session.get("meter", [])
-                    if meters:
-                        beats_per_bar = int(meters[0].get("numerator", 4))
-
-                    tracks = {int(t["id"]): t for t in session.get("tracks", []) if "id" in t}
-                    sources = {int(s["id"]): s for s in session.get("sources", []) if "id" in s}
-                    tr = tracks.get(tid)
-                    resolved: Path | None = None
-                    if tr is not None:
-                        clips = tr.get("clips", [])
-                        if (
-                            len(clips) == 1
-                            and int(clips[0].get("start", 0)) == 0
-                            and int(clips[0].get("offset", 0)) == 0
-                        ):
-                            src_id = clips[0].get("source")
-                            if src_id is not None and int(src_id) in sources:
-                                cand = Path(str(sources[int(src_id)]["path"]))
-                                if cand.is_file():
-                                    resolved = cand
-                    if resolved is None:
-                        resolved = _bounce_single_track(
-                            client,
-                            tid,
-                            WORK_DIR / f"chord_track_{tid}.wav",
-                            session,
-                            log_cb=self._log_cb,
-                        )
-                    target_path = str(resolved)
+                    target_path, session = self._resolve_session_audio_for_chord(
+                        client, selected_track, fallback_path
+                    )
+                    if session is not None:
+                        sample_rate = int(session.get("sample_rate", 48000))
+                        tempo_events = _parse_tempo_events(session)
+                        meters = session.get("meter", [])
+                        if meters:
+                            beats_per_bar = int(meters[0].get("numerator", 4))
 
                 self._log_cb(f"コード検出を実行中: {target_path}")
                 res = analyze_audio_chords(
@@ -539,6 +672,31 @@ class ChordAnalysisBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _push_editor_history(self) -> None:
+        snap = {
+            "root": self._editor_root_index,
+            "type": self._editor_type_index,
+            "tensions": list(self._editor_tensions),
+            "bass": self._editor_bass_index,
+        }
+        if self._editor_history_pos >= 0 and self._editor_history_pos < len(self._editor_history):
+            self._editor_history = self._editor_history[: self._editor_history_pos + 1]
+        self._editor_history.append(snap)
+        if len(self._editor_history) > 30:
+            self._editor_history = self._editor_history[-30:]
+        self._editor_history_pos = len(self._editor_history) - 1
+
+    def _sync_editor_from_chord(self, chord_name: str) -> None:
+        parts = parse_chord_to_editor_parts(chord_name)
+        self._editor_root_index = int(parts["rootIndex"])
+        self._editor_type_index = int(parts["typeIndex"])
+        self._editor_tensions = list(parts["tensions"])
+        self._editor_bass_index = int(parts["bassIndex"])
+        self._editor_history = []
+        self._editor_history_pos = -1
+        self._push_editor_history()
+        self.editorChanged.emit()
+
     @Slot(int)
     def selectSegment(self, index: int) -> None:
         """コードトラック上の区間を選択し、現在のコードをプレビュー試聴する。"""
@@ -546,16 +704,94 @@ class ChordAnalysisBridge(QObject):
             return
         self._selected_segment_index = index
         seg = self._result.segments[index]
+        self._log_ui("selectSegment", f"seg={index + 1},chord={seg.chord}")
+        self._sync_editor_from_chord(seg.chord)
         self.selectionChanged.emit()
         self.previewChord(seg.chord)
 
     @Slot(int)
     def setAssistantTab(self, index: int) -> None:
-        """候補タブ（Detected/Proximity/CoF/List）を切り替え、候補を再表示する。"""
-        if index in {0, 1, 2, 3}:
+        """右パネルタブ（0:Detected / 1:Editor / 2:Chord Assistant）を切り替える。"""
+        if index in {0, 1, 2}:
             self._assistant_tab_index = index
+            self._log_ui("setAssistantTab", f"tab={index}")
             self.assistantTabChanged.emit()
             self.selectionChanged.emit()
+
+    @Slot(int)
+    def setEditorRoot(self, idx: int) -> None:
+        if 0 <= idx < len(EDITOR_ROOTS):
+            if self._editor_bass_index == self._editor_root_index:
+                self._editor_bass_index = idx
+            self._editor_root_index = idx
+            self._push_editor_history()
+            self.editorChanged.emit()
+            self._log_ui("editorSetRoot", self.editorChordName)
+            self.previewChord(self.editorChordName)
+
+    @Slot(int)
+    def setEditorType(self, idx: int) -> None:
+        if 0 <= idx < len(EDITOR_TYPES):
+            self._editor_type_index = idx
+            self._push_editor_history()
+            self.editorChanged.emit()
+            self._log_ui("editorSetType", self.editorChordName)
+            self.previewChord(self.editorChordName)
+
+    @Slot(str)
+    def toggleEditorTension(self, tension: str) -> None:
+        if tension not in EDITOR_TENSIONS:
+            return
+        if tension in self._editor_tensions:
+            self._editor_tensions.remove(tension)
+        else:
+            if tension == "7" and "j7" in self._editor_tensions:
+                self._editor_tensions.remove("j7")
+            elif tension == "j7" and "7" in self._editor_tensions:
+                self._editor_tensions.remove("7")
+            self._editor_tensions.append(tension)
+        self._push_editor_history()
+        self.editorChanged.emit()
+        self._log_ui("editorToggleTension", self.editorChordName)
+        self.previewChord(self.editorChordName)
+
+    @Slot(int)
+    def setEditorBass(self, idx: int) -> None:
+        if 0 <= idx < len(EDITOR_ROOTS):
+            self._editor_bass_index = idx
+            self._push_editor_history()
+            self.editorChanged.emit()
+            self._log_ui("editorSetBass", self.editorChordName)
+            self.previewChord(self.editorChordName)
+
+    @Slot()
+    def editorUndo(self) -> None:
+        if self._editor_history_pos > 0:
+            self._editor_history_pos -= 1
+            snap = self._editor_history[self._editor_history_pos]
+            self._editor_root_index = int(snap["root"])
+            self._editor_type_index = int(snap["type"])
+            self._editor_tensions = list(snap["tensions"])
+            self._editor_bass_index = int(snap["bass"])
+            self.editorChanged.emit()
+            self.previewChord(self.editorChordName)
+
+    @Slot()
+    def editorRedo(self) -> None:
+        if 0 <= self._editor_history_pos < len(self._editor_history) - 1:
+            self._editor_history_pos += 1
+            snap = self._editor_history[self._editor_history_pos]
+            self._editor_root_index = int(snap["root"])
+            self._editor_type_index = int(snap["type"])
+            self._editor_tensions = list(snap["tensions"])
+            self._editor_bass_index = int(snap["bass"])
+            self.editorChanged.emit()
+            self.previewChord(self.editorChordName)
+
+    @Slot()
+    def applyEditorChord(self) -> None:
+        """Chord Editor で組み立てたコードを選択区間へ確定適用する。"""
+        self.applyChordToSelectedSegment(self.editorChordName)
 
     @Slot(str)
     def previewChord(self, chord_name: str) -> None:
@@ -575,6 +811,10 @@ class ChordAnalysisBridge(QObject):
         clean = chord_name.strip()
         if not clean:
             return
+        self._log_ui(
+            "applyChordToSelectedSegment",
+            f"seg={self._selected_segment_index + 1},chord={clean}",
+        )
         seg.chord = clean
         seg.confidence = 1.0
         seg.predicted_by_edit = False
@@ -594,12 +834,15 @@ class ChordAnalysisBridge(QObject):
         if predicted_count > 0:
             msg += f"（傾向から右側 {predicted_count} 区間を先読み更新）"
         self._log_cb(msg)
+        for line in self._result.last_predict_trace:
+            self._log_cb(f"  [先読み] {line}")
 
     @Slot()
     def confirmUpToSelected(self) -> None:
         """選択区間までを編集確定済み（保護境界）とし、右側へ傾向を先読み反映する。"""
         if not self._result or self._selected_segment_index < 0:
             return
+        self._log_ui("confirmUpToSelected", f"seg={self._selected_segment_index + 1}")
         self._result.edited_until_index = max(
             self._result.edited_until_index, self._selected_segment_index
         )
@@ -617,21 +860,21 @@ class ChordAnalysisBridge(QObject):
         if predicted_count > 0:
             msg += f"（右側 {predicted_count} 区間を先読み更新）"
         self._log_cb(msg)
+        for line in self._result.last_predict_trace:
+            self._log_cb(f"  [先読み] {line}")
 
-    @Slot()
-    def splitSelectedSegment(self) -> None:
-        """選択中のコード区間を中央で 2 分割する（1 小節内のコードチェンジ用）。"""
-        seg = self._get_selected_segment()
-        if seg is None or not self._result:
+    def _split_segment_at_beat(self, idx: int, mid_beat: float, *, source: str) -> None:
+        """指定インデックスの区間を任意の小数拍 mid_beat で 2 分割する共通処理。"""
+        if not self._result or not (0 <= idx < len(self._result.segments)):
             return
-        if seg.end_sec - seg.start_sec < 0.3:
-            self._log_cb("区間が短すぎるため分割できません。")
+        seg = self._result.segments[idx]
+        if mid_beat <= seg.start_beat + 0.1 or mid_beat >= seg.end_beat - 0.1:
+            self._log_cb("分割位置が区間端に近すぎるため分割をスキップしました。")
             return
-        mid_beat = (seg.start_beat + seg.end_beat) // 2
-        if mid_beat > seg.start_beat and mid_beat < len(self._result.beat_times):
-            mid_sec = self._result.beat_times[mid_beat]
-        else:
-            mid_sec = 0.5 * (seg.start_sec + seg.end_sec)
+        mid_sec = beat_to_sec(self._result.beat_times, mid_beat, self._result.duration_sec)
+        if mid_sec - seg.start_sec < 0.08 or seg.end_sec - mid_sec < 0.08:
+            self._log_cb("分割後の区間が短すぎるため分割できません。")
+            return
 
         left_cands = _candidates_from_beat_scores(
             self._result.beat_top_scores, seg.start_beat, mid_beat, seg.detected_candidates
@@ -663,12 +906,12 @@ class ChordAnalysisBridge(QObject):
             was_split=True,
             detected_candidates=right_cands,
         )
-        idx = self._selected_segment_index
         self._result.segments[idx : idx + 1] = [left, right]
         if idx <= self._result.edited_until_index:
             self._result.edited_until_index += 1
         else:
             self._result.edited_until_index = idx + 1
+        self._selected_segment_index = idx
         predicted_count = 0
         if self._auto_predict_ahead:
             predicted_count = len(apply_edit_trend_ahead(self._result))
@@ -677,10 +920,47 @@ class ChordAnalysisBridge(QObject):
         self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
-        msg = f"区間 {idx + 1} を 2 分割しました。"
+
+        self._log_ui(
+            source,
+            f"seg={idx + 1},split_beat={mid_beat:.3f},split_sec={mid_sec:.3f}",
+        )
+        msg = (
+            f"区間 {idx + 1} ({seg.start_beat:.2f}→{seg.end_beat:.2f}拍) を "
+            f"{mid_beat:.2f}拍 ({mid_sec:.2f}s) で 2 分割しました。"
+        )
         if predicted_count > 0:
             msg += f"（分割傾向から右側 {predicted_count} 区間を先読み更新）"
         self._log_cb(msg)
+        for line in self._result.last_predict_trace:
+            self._log_cb(f"  [先読み] {line}")
+
+    @Slot()
+    def splitSelectedSegment(self) -> None:
+        """選択中のコード区間を中央（スナップ単位対応）で 2 分割する。"""
+        seg = self._get_selected_segment()
+        if seg is None or not self._result:
+            return
+        span = float(seg.end_beat - seg.start_beat)
+        if span < 0.25 or seg.end_sec - seg.start_sec < 0.16:
+            self._log_cb("区間が短すぎるため分割できません。")
+            return
+        div = max(1, int(self._split_snap_div))
+        raw_mid = 0.5 * (seg.start_beat + seg.end_beat)
+        mid_beat = round(raw_mid * div) / float(div)
+        if mid_beat <= seg.start_beat + 0.05 or mid_beat >= seg.end_beat - 0.05:
+            mid_beat = round(raw_mid * 4.0) / 4.0
+        self._split_segment_at_beat(self._selected_segment_index, mid_beat, source="splitSelected")
+
+    @Slot(int, float)
+    def splitSegmentAtSec(self, seg_index: int, split_sec: float) -> None:
+        """タイムライン上のホバークリック位置（秒）をスナップ拍へ丸めて一発分割する。"""
+        if not self._result or not (0 <= seg_index < len(self._result.segments)):
+            return
+        raw_beat = sec_to_beat(self._result.beat_times, float(split_sec))
+        div = max(1, int(self._split_snap_div))
+        snapped_beat = round(raw_beat * div) / float(div)
+        self._split_segment_at_beat(seg_index, snapped_beat, source="splitAtHoverGrid")
 
     @Slot()
     def mergeSelectedWithNext(self) -> None:
@@ -692,6 +972,10 @@ class ChordAnalysisBridge(QObject):
             return
         cur = self._result.segments[idx]
         nxt = self._result.segments[idx + 1]
+        prev_range = (
+            f"[{cur.start_beat:.2f}→{cur.end_beat:.2f}拍]"
+            f"+[{nxt.start_beat:.2f}→{nxt.end_beat:.2f}拍]"
+        )
         cur_orig = cur.original_chord or cur.chord
         nxt_orig = nxt.original_chord or nxt.chord
         cur.end_sec = nxt.end_sec
@@ -715,16 +999,23 @@ class ChordAnalysisBridge(QObject):
         self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
-        msg = f"区間 {idx + 1} と {idx + 2} を結合しました。"
+        self._log_ui(
+            "mergeSelectedWithNext",
+            f"seg={idx + 1},range={cur.start_beat:.2f}-{cur.end_beat:.2f}",
+        )
+        msg = f"区間 {idx + 1} と {idx + 2} ({prev_range}) を結合しました。"
         if predicted_count > 0:
             msg += f"（結合傾向から右側 {predicted_count} 区間を先読み更新）"
         self._log_cb(msg)
+        for line in self._result.last_predict_trace:
+            self._log_cb(f"  [先読み] {line}")
 
     @Slot()
     def jumpToNextSuspect(self) -> None:
         """要確認 (⚠) と判定された次の区間へ移動し、再生位置も合わせて試聴する。"""
         if not self._result or not self._result.segments:
             return
+        self._log_ui("jumpToNextSuspect")
         n = len(self._result.segments)
         start = self._selected_segment_index + 1
         for offset in range(n):
@@ -745,13 +1036,54 @@ class ChordAnalysisBridge(QObject):
 
     @Slot()
     def togglePlayback(self) -> None:
-        """対象オーディオの再生／停止を切り替える。"""
+        """対象オーディオの再生／一時停止を切り替える。"""
         if not self._result:
             return
+        self._log_ui("togglePlayback", f"playing={not self._playing},sec={self._playhead_sec:.2f}")
         if self._playing:
             self._audio_player.stop()
         else:
             self._audio_player.play(self._playhead_sec)
+
+    @Slot()
+    def stopPlayback(self) -> None:
+        """対象オーディオの再生を停止し、先頭へ戻る。"""
+        if not self._result:
+            return
+        self._log_ui("stopPlayback")
+        if self._playing:
+            self._audio_player.stop()
+        self.seekTo(0.0)
+
+    @Slot()
+    def seekToStart(self) -> None:
+        """再生位置を先頭（0.0s）へ戻す。"""
+        if not self._result:
+            return
+        self._log_ui("seekToStart")
+        self.seekTo(0.0)
+
+    @Slot(int)
+    def stepBar(self, delta: int) -> None:
+        """現在位置から指定小節数（+1 / -1 等）だけ前後へ移動する。"""
+        if not self._result:
+            return
+        self._log_ui("stepBar", f"delta={delta}")
+        bpb = max(1, int(self._result.beats_per_bar))
+        beats = self._result.beat_times
+        if beats:
+            downbeats = [beats[i] for i in range(0, len(beats), bpb)]
+            if downbeats:
+                cur_bar = 0
+                for bi, t in enumerate(downbeats):
+                    if t <= self._playhead_sec + 0.08:
+                        cur_bar = bi
+                    else:
+                        break
+                target_bar = max(0, min(len(downbeats) - 1, cur_bar + int(delta)))
+                self.seekTo(downbeats[target_bar])
+                return
+        self.seekTo(self._playhead_sec + float(delta) * 2.0)
 
     @Slot()
     def saveChordJson(self) -> None:
@@ -759,10 +1091,77 @@ class ChordAnalysisBridge(QObject):
         if not self._result:
             self._log_cb("エラー: 先にコード検出を実行してください。")
             return
-        stem = Path(self._result.audio_path).stem
+        self._log_ui("saveChordJson")
+        stem = Path(self._result.audio_path).stem if self._result.audio_path else "restored"
         out_path = WORK_DIR / f"chords_{stem}.json"
         saved = self._result.save_json(out_path)
         self._log_cb(f"確定コード進行を保存しました: {saved}")
+
+    @Slot(str)
+    def loadChordJson(self, file_url_or_path: str) -> None:
+        """保存済みのコード進行 JSON を読み込み、編集状態・波形を再開する。"""
+        if self._busy:
+            return
+        raw = str(file_url_or_path).strip()
+        local = QUrl(raw).toLocalFile() if raw.startswith("file:") else raw
+        if not local:
+            return
+        self._log_ui("loadChordJson", Path(local).name)
+        self._audio_player.stop()
+        self._busy = True
+        self.busyChanged.emit()
+
+        def worker() -> None:
+            try:
+                res = ChordAnalysisResult.load_json(local)
+                self._log_cb(
+                    f"保存済みコード JSON を読み込みました: {local} "
+                    f"(区間数={len(res.segments)}, 確定境界={res.edited_until_index + 1})"
+                )
+                self._analysisDone.emit(res, res.audio_path)
+            except Exception as exc:
+                self._log_cb(f"JSON 読込エラー: {exc}")
+                self._analysisDone.emit(None, "")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def restoreFromSoundCraftMarkers(self) -> None:
+        """SoundCraft の Markers 2 (コード) / Markers 3 (キー) から編集状態を復元する。"""
+        if self._busy:
+            return
+        self._log_ui("restoreFromSoundCraftMarkers")
+        selected_track = (
+            self._audio_tracks[self._selected_audio_track_index]
+            if 0 <= self._selected_audio_track_index < len(self._audio_tracks)
+            else None
+        )
+        fallback_path = str(self._get_flac()).strip()
+        port = int(self._get_port())
+
+        self._audio_player.stop()
+        self._busy = True
+        self.busyChanged.emit()
+
+        def worker() -> None:
+            try:
+                client = SoundCraftClient(port=port)
+                target_path = fallback_path
+                if selected_track is not None:
+                    target_path, _ = self._resolve_session_audio_for_chord(
+                        client, selected_track, fallback_path
+                    )
+                res = restore_chords_from_soundcraft(client, audio_path=target_path)
+                self._log_cb(
+                    f"SoundCraft のマーカートラックから {len(res.segments)} 個の"
+                    "コード区間を復元しました。"
+                )
+                self._analysisDone.emit(res, target_path)
+            except Exception as exc:
+                self._log_cb(f"マーカー復元エラー: {exc}")
+                self._analysisDone.emit(None, "")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     @Slot()
     def applyToSoundCraftMarkers(self) -> None:

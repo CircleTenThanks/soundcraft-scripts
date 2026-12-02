@@ -9,6 +9,7 @@ ApplicationWindow {
 
     required property var bridge
     required property var chordBridge
+    required property var quantizeBridge
     required property var splitBridge
     required property var syncBridge
     required property var tempoBridge
@@ -30,7 +31,7 @@ ApplicationWindow {
 
             Layout.fillWidth: true
             onCurrentIndexChanged: {
-                const tabNames = ["素材インポート", "音声テンポ解析", "トラック同期", "左右手分離", "コード検出"];
+                const tabNames = ["素材インポート", "音声テンポ解析", "トラック同期", "左右手分離", "コード検出", "MIDI クオンタイズ"];
                 window.bridge.logUiAction("Main", "tab_change", tabNames[tabBar.currentIndex] || String(tabBar.currentIndex));
                 if (tabBar.currentIndex === 1) {
                     window.tempoBridge.refreshTracks();
@@ -40,6 +41,8 @@ ApplicationWindow {
                     window.splitBridge.refreshTracks();
                 } else if (tabBar.currentIndex === 4) {
                     window.chordBridge.refreshTracks();
+                } else if (tabBar.currentIndex === 5) {
+                    window.quantizeBridge.refreshTracks();
                 }
             }
 
@@ -61,6 +64,10 @@ ApplicationWindow {
 
             TabButton {
                 text: "コード検出＆編集"
+            }
+
+            TabButton {
+                text: "MIDI クオンタイズ"
             }
         }
 
@@ -423,6 +430,10 @@ ApplicationWindow {
 
             ChordAnalysisView {
                 chordBridge: window.chordBridge
+            }
+
+            MidiQuantizeView {
+                quantizeBridge: window.quantizeBridge
             }
         }
 

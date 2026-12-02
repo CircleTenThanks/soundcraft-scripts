@@ -23,6 +23,7 @@ from scripts.project_importer.logic import (
     list_instrument_tracks,
     save_track_preset,
 )
+from scripts.project_importer.quantize_bridge import MidiQuantizeBridge
 from scripts.project_importer.split_bridge import HandSplitBridge
 from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
@@ -519,19 +520,28 @@ def main() -> int:
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         get_flac_callback=lambda: bridge.flacPath,
+        ui_log_callback=bridge.logUiAction,
     )
     sync_bridge = TrackSyncBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
     )
     split_bridge = HandSplitBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
     )
     chord_bridge = ChordAnalysisBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         get_flac_callback=lambda: bridge.flacPath,
+        ui_log_callback=bridge.logUiAction,
+    )
+    quantize_bridge = MidiQuantizeBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
     )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
@@ -543,6 +553,7 @@ def main() -> int:
             "syncBridge": sync_bridge,
             "splitBridge": split_bridge,
             "chordBridge": chord_bridge,
+            "quantizeBridge": quantize_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

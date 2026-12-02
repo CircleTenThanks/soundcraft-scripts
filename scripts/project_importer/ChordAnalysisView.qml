@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import "../common/components"
 
@@ -10,6 +11,15 @@ ColumnLayout {
     required property var chordBridge
 
     spacing: 8
+
+    FileDialog {
+        id: chordJsonDialog
+
+        currentFolder: root.chordBridge.workDirUrl
+        nameFilters: ["コード進行 JSON (*.json)", "すべてのファイル (*)"]
+        title: "保存済みコード進行 JSON を開く"
+        onAccepted: root.chordBridge.loadChordJson(chordJsonDialog.selectedFile)
+    }
 
     Shortcut {
         enabled: root.visible && root.chordBridge.durationSec > 0 && !(root.Window.activeFocusItem instanceof TextEdit) && !(root.Window.activeFocusItem instanceof TextInput)
@@ -70,10 +80,22 @@ ColumnLayout {
                 }
 
                 Button {
+                    enabled: !root.chordBridge.busy
+                    text: "JSON を開く"
+                    onClicked: chordJsonDialog.open()
+                }
+
+                Button {
                     enabled: !root.chordBridge.busy && root.chordBridge.durationSec > 0
                     highlighted: true
                     text: "マーカーに反映"
                     onClicked: root.chordBridge.applyToSoundCraftMarkers()
+                }
+
+                Button {
+                    enabled: !root.chordBridge.busy
+                    text: "マーカーから復元"
+                    onClicked: root.chordBridge.restoreFromSoundCraftMarkers()
                 }
 
                 RowLayout {
@@ -105,7 +127,7 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        Layout.preferredHeight: 290
+        Layout.preferredHeight: 316
         title: "キートラック・コードトラック & 波形（ルーラー上下ドラッグでズーム / コードクリックで和音試聴・候補表示）"
 
         ColumnLayout {
@@ -115,99 +137,6 @@ ColumnLayout {
             Flow {
                 Layout.fillWidth: true
                 spacing: 8
-
-                Button {
-                    enabled: root.chordBridge.durationSec > 0
-                    text: root.chordBridge.playing ? "停止 (Space)" : "再生 (Space)"
-                    onClicked: root.chordBridge.togglePlayback()
-                }
-
-                RowLayout {
-                    spacing: 4
-
-                    Label {
-                        font.pixelSize: 12
-                        text: "オーディオ:"
-                    }
-
-                    Slider {
-                        id: musicVolSlider
-
-                        Layout.preferredWidth: 72
-                        enabled: root.chordBridge.durationSec > 0
-                        from: 0.0
-                        to: 1.0
-                        value: root.chordBridge.musicVolume
-                        onMoved: root.chordBridge.musicVolume = musicVolSlider.value
-                    }
-
-                    CheckBox {
-                        id: musicMuteCheck
-
-                        checked: root.chordBridge.musicMuted
-                        enabled: root.chordBridge.durationSec > 0
-                        text: "M"
-                        ToolTip.text: "オーディオをミュート"
-                        ToolTip.visible: hovered
-                        onToggled: root.chordBridge.musicMuted = musicMuteCheck.checked
-                    }
-                }
-
-                RowLayout {
-                    spacing: 4
-
-                    Label {
-                        font.pixelSize: 12
-                        text: "クリック:"
-                    }
-
-                    Slider {
-                        id: clickVolSlider
-
-                        Layout.preferredWidth: 72
-                        enabled: root.chordBridge.durationSec > 0
-                        from: 0.0
-                        to: 1.0
-                        value: root.chordBridge.clickVolume
-                        onMoved: root.chordBridge.clickVolume = clickVolSlider.value
-                    }
-
-                    CheckBox {
-                        id: clickMuteCheck
-
-                        checked: root.chordBridge.clickMuted
-                        enabled: root.chordBridge.durationSec > 0
-                        text: "M"
-                        ToolTip.text: "クリック音をミュート"
-                        ToolTip.visible: hovered
-                        onToggled: root.chordBridge.clickMuted = clickMuteCheck.checked
-                    }
-                }
-
-                RowLayout {
-                    spacing: 4
-
-                    CheckBox {
-                        id: playWithChordsCheck
-
-                        checked: root.chordBridge.playWithChords
-                        enabled: root.chordBridge.durationSec > 0
-                        text: "コード音:"
-                        onToggled: root.chordBridge.playWithChords = playWithChordsCheck.checked
-                    }
-
-                    Slider {
-                        id: chordVolSlider
-
-                        Layout.preferredWidth: 72
-                        enabled: root.chordBridge.durationSec > 0 && root.chordBridge.playWithChords
-                        from: 0.0
-                        to: 1.0
-                        value: root.chordBridge.chordOverlayVolume
-                        visible: root.chordBridge.playWithChords
-                        onMoved: root.chordBridge.chordOverlayVolume = chordVolSlider.value
-                    }
-                }
 
                 Label {
                     font.bold: true
@@ -225,6 +154,30 @@ ColumnLayout {
                     enabled: root.chordBridge.selectedSegmentIndex >= 0
                     text: "選択区間を2分割"
                     onClicked: root.chordBridge.splitSelectedSegment()
+                }
+
+                Button {
+                    checkable: true
+                    checked: root.chordBridge.splitMode
+                    enabled: root.chordBridge.durationSec > 0
+                    highlighted: root.chordBridge.splitMode
+                    text: root.chordBridge.splitMode ? "✂ 分割モード ON" : "✂ カーソル分割"
+                    ToolTip.delay: 300
+                    ToolTip.text: "ONにするとコードトラック上のマウス位置を拍グリッドで一発分割できます"
+                    ToolTip.visible: hovered
+                    onToggled: root.chordBridge.splitMode = checked
+                }
+
+                ComboBox {
+                    id: snapDivCombo
+
+                    Layout.preferredWidth: 118
+                    currentIndex: [1, 2, 3, 4].indexOf(root.chordBridge.splitSnapDiv)
+                    enabled: root.chordBridge.durationSec > 0
+                    model: ["1拍単位", "1/2拍 (付点)", "1/3拍 (3連)", "1/4拍 (16分)"]
+                    onActivated: idx => {
+                        root.chordBridge.splitSnapDiv = [1, 2, 3, 4][idx] || 2;
+                    }
                 }
 
                 Button {
@@ -381,11 +334,150 @@ ColumnLayout {
 
                                 MouseArea {
                                     anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
+                                    cursorShape: root.chordBridge.splitMode ? Qt.CrossCursor : Qt.PointingHandCursor
+                                    enabled: !root.chordBridge.splitMode
                                     onClicked: {
                                         root.forceActiveFocus();
                                         root.chordBridge.selectSegment(segBlock.index);
                                     }
+                                }
+                            }
+                        }
+
+                        // 分割モード時のホバー拍グリッドガイド線 & クリック一発分割オーバーレイ
+                        Item {
+                            id: splitHoverOverlay
+
+                            property int hoverSegIndex: -1
+                            property string hoverBeatLabel: ""
+                            property real hoverSnapSec: -1
+                            property real hoverSnapX: -1
+
+                            anchors.fill: parent
+                            visible: root.chordBridge.splitMode && root.chordBridge.durationSec > 0
+                            z: 10
+
+                            function updateSnapFromX(mx) {
+                                const dur = Math.max(0.01, root.chordBridge.durationSec);
+                                const rawSec = Math.max(0.0, Math.min(dur, (mx / Math.max(1, width)) * dur));
+                                const beats = root.chordBridge.beatTimes || [];
+                                const div = Math.max(1, root.chordBridge.splitSnapDiv);
+                                const bpb = Math.max(1, root.chordBridge.beatsPerBar);
+
+                                let beatPos = 0.0;
+                                if (beats.length >= 2) {
+                                    if (rawSec <= beats[0]) {
+                                        beatPos = 0.0;
+                                    } else {
+                                        let found = false;
+                                        for (let i = 0; i < beats.length - 1; i++) {
+                                            if (beats[i] <= rawSec && rawSec <= beats[i + 1]) {
+                                                const span = Math.max(1e-6, beats[i + 1] - beats[i]);
+                                                beatPos = i + (rawSec - beats[i]) / span;
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!found) {
+                                            const step = Math.max(0.05, beats[beats.length - 1] - beats[beats.length - 2]);
+                                            beatPos = (beats.length - 1) + (rawSec - beats[beats.length - 1]) / step;
+                                        }
+                                    }
+                                    beatPos = Math.round(beatPos * div) / div;
+                                    const lo = Math.max(0, Math.min(beats.length - 1, Math.floor(beatPos)));
+                                    const hi = Math.min(beats.length - 1, lo + 1);
+                                    const frac = beatPos - lo;
+                                    const snapSec = beats[lo] + (beats[hi] - beats[lo]) * frac;
+                                    hoverSnapSec = snapSec;
+                                    hoverSnapX = (snapSec / dur) * width;
+                                } else {
+                                    hoverSnapSec = rawSec;
+                                    hoverSnapX = mx;
+                                }
+
+                                const barNum = Math.floor(beatPos / bpb) + 1;
+                                const rem = beatPos - Math.floor(beatPos / bpb) * bpb;
+                                const wb = Math.floor(rem + 1e-4);
+                                const fr = rem - wb;
+                                hoverBeatLabel = barNum + "." + (wb + 1) + (fr > 0.05 ? ("." + Math.round(fr * 100)) : "");
+
+                                const segs = root.chordBridge.segments || [];
+                                let segIdx = -1;
+                                for (let k = 0; k < segs.length; k++) {
+                                    if (hoverSnapSec > segs[k].startSec + 0.05 && hoverSnapSec < segs[k].endSec - 0.05) {
+                                        segIdx = k;
+                                        break;
+                                    }
+                                }
+                                hoverSegIndex = segIdx;
+                                splitGuideCanvas.requestPaint();
+                            }
+
+                            Canvas {
+                                id: splitGuideCanvas
+
+                                anchors.fill: parent
+                                onPaint: {
+                                    const ctx = getContext("2d");
+                                    ctx.clearRect(0, 0, width, height);
+                                    if (!splitHoverOverlay.visible || splitHoverOverlay.hoverSnapX < 0) {
+                                        return;
+                                    }
+                                    const dur = Math.max(0.01, root.chordBridge.durationSec);
+                                    const beats = root.chordBridge.beatTimes || [];
+                                    const div = Math.max(1, root.chordBridge.splitSnapDiv);
+                                    const bpb = Math.max(1, root.chordBridge.beatsPerBar);
+
+                                    // 細かいスナップグリッドの薄いガイド線を描画
+                                    if (beats.length >= 2) {
+                                        ctx.strokeStyle = "rgba(0, 229, 255, 0.16)";
+                                        ctx.lineWidth = 1;
+                                        for (let i = 0; i < beats.length - 1; i++) {
+                                            for (let d = 0; d < div; d++) {
+                                                const t = beats[i] + (beats[i + 1] - beats[i]) * (d / div);
+                                                const gx = (t / dur) * width;
+                                                ctx.beginPath();
+                                                ctx.moveTo(gx, 0);
+                                                ctx.lineTo(gx, height);
+                                                ctx.stroke();
+                                            }
+                                        }
+                                    }
+
+                                    // カーソル直下のスナップ分割線
+                                    const sx = splitHoverOverlay.hoverSnapX;
+                                    ctx.strokeStyle = splitHoverOverlay.hoverSegIndex >= 0 ? "#00e5ff" : "#ff6e40";
+                                    ctx.lineWidth = 2;
+                                    ctx.beginPath();
+                                    ctx.moveTo(sx, 0);
+                                    ctx.lineTo(sx, height);
+                                    ctx.stroke();
+
+                                    if (splitHoverOverlay.hoverBeatLabel.length > 0) {
+                                        ctx.fillStyle = "#00e5ff";
+                                        ctx.font = "bold 10px sans-serif";
+                                        ctx.fillText("✂ " + splitHoverOverlay.hoverBeatLabel, Math.min(width - 56, sx + 4), 12);
+                                    }
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.SplitHCursor
+                                hoverEnabled: true
+                                onClicked: mouse => {
+                                    splitHoverOverlay.updateSnapFromX(mouse.x);
+                                    if (splitHoverOverlay.hoverSegIndex >= 0 && splitHoverOverlay.hoverSnapSec >= 0) {
+                                        root.forceActiveFocus();
+                                        root.chordBridge.splitSegmentAtSec(splitHoverOverlay.hoverSegIndex, splitHoverOverlay.hoverSnapSec);
+                                    }
+                                }
+                                onExited: {
+                                    splitHoverOverlay.hoverSnapX = -1;
+                                    splitGuideCanvas.requestPaint();
+                                }
+                                onPositionChanged: mouse => {
+                                    splitHoverOverlay.updateSnapFromX(mouse.x);
                                 }
                             }
                         }
@@ -479,6 +571,30 @@ ColumnLayout {
                         }
                     }
                 }
+            }
+
+            PlaybackTransportBar {
+                Layout.fillWidth: true
+                chordOverlayVolume: root.chordBridge.chordOverlayVolume
+                clickMuted: root.chordBridge.clickMuted
+                clickVolume: root.chordBridge.clickVolume
+                durationSec: root.chordBridge.durationSec
+                musicMuted: root.chordBridge.musicMuted
+                musicVolume: root.chordBridge.musicVolume
+                playWithChords: root.chordBridge.playWithChords
+                playheadSec: root.chordBridge.playheadSec
+                playing: root.chordBridge.playing
+                showChordOverlay: true
+                onChordOverlayVolumeMoved: value => root.chordBridge.chordOverlayVolume = value
+                onClickMuteToggled: checked => root.chordBridge.clickMuted = checked
+                onClickVolumeMoved: value => root.chordBridge.clickVolume = value
+                onMusicMuteToggled: checked => root.chordBridge.musicMuted = checked
+                onMusicVolumeMoved: value => root.chordBridge.musicVolume = value
+                onPlayWithChordsToggled: checked => root.chordBridge.playWithChords = checked
+                onSeekToStartRequested: root.chordBridge.seekToStart()
+                onStepBarRequested: delta => root.chordBridge.stepBar(delta)
+                onStopPlaybackRequested: root.chordBridge.stopPlayback()
+                onTogglePlaybackRequested: root.chordBridge.togglePlayback()
             }
         }
     }
@@ -592,7 +708,7 @@ ColumnLayout {
                 }
             }
 
-            // 右パネル: Cubase Chord Assistant 風 候補バーリスト & タブ
+            // 右パネル: Cubase 準拠 3 タブ構成 (Detected / Editor / Chord Assistant)
             ColumnLayout {
                 Layout.fillHeight: true
                 Layout.fillWidth: true
@@ -606,26 +722,24 @@ ColumnLayout {
                     onCurrentIndexChanged: root.chordBridge.setAssistantTab(assistantTabBar.currentIndex)
 
                     TabButton {
-                        text: "Detected"
+                        text: "Detected (検出)"
                     }
 
                     TabButton {
-                        text: "Proximity"
+                        text: "Editor (構成選択)"
                     }
 
                     TabButton {
-                        text: "Circle of Fifths"
-                    }
-
-                    TabButton {
-                        text: "List (Cadence)"
+                        text: "Chord Assistant (進行予測)"
                     }
                 }
 
+                // タブ 0 (Detected) / タブ 2 (Chord Assistant) 用候補リスト
                 ScrollView {
                     Layout.fillHeight: true
                     Layout.fillWidth: true
                     clip: true
+                    visible: root.chordBridge.assistantTabIndex !== 1
 
                     ListView {
                         model: root.chordBridge.currentCandidates
@@ -651,7 +765,7 @@ ColumnLayout {
                                 Rectangle {
                                     Layout.fillHeight: true
                                     Layout.margins: 3
-                                    Layout.preferredWidth: 74
+                                    Layout.preferredWidth: 82
                                     color: candRow.modelData.barColor
                                     radius: 2
 
@@ -662,6 +776,15 @@ ColumnLayout {
                                         font.pixelSize: 12
                                         text: candRow.modelData.chord
                                     }
+                                }
+
+                                Label {
+                                    Layout.preferredWidth: 150
+                                    color: "#9aa8c7"
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 10
+                                    text: candRow.modelData.reason || ""
+                                    visible: root.chordBridge.assistantTabIndex === 2 && text.length > 0
                                 }
 
                                 Item {
@@ -679,7 +802,7 @@ ColumnLayout {
                                 }
 
                                 Label {
-                                    Layout.preferredWidth: 42
+                                    Layout.preferredWidth: 38
                                     color: "#cccccc"
                                     font.pixelSize: 11
                                     horizontalAlignment: Text.AlignRight
@@ -703,6 +826,275 @@ ColumnLayout {
                                 onClicked: root.chordBridge.previewChord(candRow.modelData.chord)
                                 onDoubleClicked: root.chordBridge.applyChordToSelectedSegment(candRow.modelData.chord)
                             }
+                        }
+                    }
+                }
+
+                // タブ 1: Cubase 風 Chord Editor (Root / Type / Tensions / Bass + 鍵盤ビュー)
+                ColumnLayout {
+                    Layout.fillHeight: true
+                    Layout.fillWidth: true
+                    spacing: 6
+                    visible: root.chordBridge.assistantTabIndex === 1
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            font.bold: true
+                            font.pixelSize: 14
+                            text: "組立コード: " + root.chordBridge.editorChordName
+                        }
+
+                        Item {
+                            Layout.fillWidth: true
+                        }
+
+                        Button {
+                            ToolTip.delay: 300
+                            ToolTip.text: "1つ前に戻る"
+                            ToolTip.visible: hovered
+                            enabled: root.chordBridge.editorCanUndo
+                            implicitWidth: 30
+                            text: "←"
+                            onClicked: root.chordBridge.editorUndo()
+                        }
+
+                        Button {
+                            ToolTip.delay: 300
+                            ToolTip.text: "やり直す"
+                            ToolTip.visible: hovered
+                            enabled: root.chordBridge.editorCanRedo
+                            implicitWidth: 30
+                            text: "→"
+                            onClicked: root.chordBridge.editorRedo()
+                        }
+
+                        Button {
+                            enabled: root.chordBridge.selectedSegmentIndex >= 0
+                            highlighted: true
+                            text: "選択区間へ適用"
+                            onClicked: root.chordBridge.applyEditorChord()
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillHeight: true
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        // 1列目: Root Note
+                        ColumnLayout {
+                            Layout.fillHeight: true
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            Label {
+                                font.bold: true
+                                font.pixelSize: 11
+                                text: "Root Note"
+                            }
+
+                            ScrollView {
+                                Layout.fillHeight: true
+                                Layout.fillWidth: true
+                                clip: true
+
+                                ListView {
+                                    model: root.chordBridge.editorRoots
+                                    spacing: 1
+
+                                    delegate: Button {
+                                        required property int index
+                                        required property string modelData
+
+                                        height: 22
+                                        highlighted: index === root.chordBridge.editorRootIndex
+                                        text: modelData
+                                        width: ListView.view.width
+                                        onClicked: root.chordBridge.setEditorRoot(index)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2列目: Chord Type
+                        ColumnLayout {
+                            Layout.fillHeight: true
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            Label {
+                                font.bold: true
+                                font.pixelSize: 11
+                                text: "Chord Type"
+                            }
+
+                            ScrollView {
+                                Layout.fillHeight: true
+                                Layout.fillWidth: true
+                                clip: true
+
+                                ListView {
+                                    model: root.chordBridge.editorTypes
+                                    spacing: 1
+
+                                    delegate: Button {
+                                        required property int index
+                                        required property string modelData
+
+                                        height: 24
+                                        highlighted: index === root.chordBridge.editorTypeIndex
+                                        text: modelData
+                                        width: ListView.view.width
+                                        onClicked: root.chordBridge.setEditorType(index)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3列目: Tensions (複数選択トグル)
+                        ColumnLayout {
+                            Layout.fillHeight: true
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            Label {
+                                font.bold: true
+                                font.pixelSize: 11
+                                text: "Tensions"
+                            }
+
+                            ScrollView {
+                                Layout.fillHeight: true
+                                Layout.fillWidth: true
+                                clip: true
+
+                                ListView {
+                                    model: root.chordBridge.editorTensions
+                                    spacing: 1
+
+                                    delegate: Button {
+                                        required property int index
+                                        required property string modelData
+
+                                        height: 22
+                                        highlighted: root.chordBridge.editorTensionsSelection.indexOf(modelData) >= 0
+                                        text: modelData
+                                        width: ListView.view.width
+                                        onClicked: root.chordBridge.toggleEditorTension(modelData)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4列目: Bass Note
+                        ColumnLayout {
+                            Layout.fillHeight: true
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            Label {
+                                font.bold: true
+                                font.pixelSize: 11
+                                text: "Bass Note"
+                            }
+
+                            ScrollView {
+                                Layout.fillHeight: true
+                                Layout.fillWidth: true
+                                clip: true
+
+                                ListView {
+                                    model: root.chordBridge.editorRoots
+                                    spacing: 1
+
+                                    delegate: Button {
+                                        required property int index
+                                        required property string modelData
+
+                                        height: 22
+                                        highlighted: index === root.chordBridge.editorBassIndex
+                                        text: modelData
+                                        width: ListView.view.width
+                                        onClicked: root.chordBridge.setEditorBass(index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 下部鍵盤プレビュー (C3=48 〜 B4=71 の 2 オクターブ)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 46
+                        border.color: "#333845"
+                        color: "#15171d"
+                        radius: 3
+
+                        Canvas {
+                            id: editorKeyboardCanvas
+
+                            anchors.fill: parent
+                            anchors.margins: 3
+                            onPaint: {
+                                const ctx = getContext("2d");
+                                const w = width;
+                                const h = height;
+                                ctx.clearRect(0, 0, w, h);
+
+                                const active = root.chordBridge.editorPreviewNotes || [];
+                                const whiteOrder = [0, 2, 4, 5, 7, 9, 11];
+                                const blackOffsets = [1, 3, -1, 6, 8, 10, -1];
+                                const totalWhites = 14;
+                                const ww = w / totalWhites;
+
+                                // 白鍵描画
+                                let wi = 0;
+                                for (let oct = 0; oct < 2; oct++) {
+                                    for (let k = 0; k < whiteOrder.length; k++) {
+                                        const midi = 48 + oct * 12 + whiteOrder[k];
+                                        const isOn = active.indexOf(midi) >= 0;
+                                        ctx.fillStyle = isOn ? "#4fc3f7" : "#dcdde1";
+                                        ctx.fillRect(wi * ww + 0.5, 0, ww - 1, h - 1);
+                                        ctx.strokeStyle = "#2b2e38";
+                                        ctx.strokeRect(wi * ww + 0.5, 0, ww - 1, h - 1);
+                                        wi++;
+                                    }
+                                }
+
+                                // 黒鍵描画
+                                wi = 0;
+                                for (let oct = 0; oct < 2; oct++) {
+                                    for (let k = 0; k < blackOffsets.length; k++) {
+                                        if (blackOffsets[k] >= 0) {
+                                            const midi = 48 + oct * 12 + blackOffsets[k];
+                                            const isOn = active.indexOf(midi) >= 0;
+                                            const bx = (wi + 1) * ww - ww * 0.32;
+                                            const bw = ww * 0.64;
+                                            ctx.fillStyle = isOn ? "#29b6f6" : "#1f2229";
+                                            ctx.fillRect(bx, 0, bw, h * 0.62);
+                                            ctx.strokeStyle = "#0e1015";
+                                            ctx.strokeRect(bx, 0, bw, h * 0.62);
+                                        }
+                                        wi++;
+                                    }
+                                }
+                            }
+
+                            Connections {
+                                function onEditorChanged() {
+                                    editorKeyboardCanvas.requestPaint();
+                                }
+                                target: root.chordBridge
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.chordBridge.previewChord(root.chordBridge.editorChordName)
                         }
                     }
                 }
