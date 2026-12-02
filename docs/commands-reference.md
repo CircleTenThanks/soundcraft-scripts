@@ -64,6 +64,10 @@ Control Protocol / MCP の `execute`（または `engine.execute`）から呼び
 | `event.tempo_constant` | セッション全体の基準テンポ（一定）を設定 | `{bpm}` |
 | `event.tempo` / `event.tempo_linear` | 指定位置にテンポ変更 / 区間線形加減速を設定 | `{bpm, at}` / `{start, end, start_bpm, end_bpm}` |
 | `event.meter` | 指定位置に拍子を設定 | `{numerator, denominator, at?}` |
+| `event.add_key_change` | 指定位置へキーシグネチャ（調）を設定 | `{key, at?}` |
+| `event.quantize` | MIDI クリップを指定グリッド・強さ・スウィングでクオンタイズ | `{grid?: "1/16"\|ticks, strength?, swing?, clips?}` |
+| `markers.add` / `markers.edit` / `markers.delete` | マーカールーラー（`1..5`）へのマーカー追加・色変更・削除 | `{name?, at?, kind?, ruler?}` / `{id, color?}` / `{id}` |
+| `view.ruler_markers2` / `view.marker_ruler_lane_color` | マーカールーラー表示切替・レーン色分け表示切替 | `{visible?: bool}` / `{value?: bool}` |
 
 ---
 
@@ -79,5 +83,6 @@ Control Protocol / MCP の `execute`（または `engine.execute`）から呼び
 | `midi.note_edit` / `midi.note_delete` | ノートの編集（配列順 `index` 指定） / 削除（`indices` 一括可） | `{clip, index, ...}` / `{clip, indices}` |
 | `midi.notes_move` | 選択ノートを時間（ticks）や音程（semitones）で移動 | `{clip, indices, ticks?, semitones?}` |
 | `file.import_audio` / `file.import_midi` / `file.import_video` | 音声 / MIDI / 動画ファイルを新規トラックとして取り込み | `{path, at?}` |
+| `file.export_midi` | MIDI / インストゥルメントトラックを SMF（`.mid`、CC#64含む）として書き出し | `{path, tracks?}` |
 | `file.bounce_mix` | ミックス全体を WAV / AIFF / FLAC に書き出し | `{path, format?, start?, end?, ...}` |
 | `file.bounce_stems` | トラックごとにステム WAV を書き出し | `{dir, format?, start?, end?, ...}` |
