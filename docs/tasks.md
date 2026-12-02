@@ -118,18 +118,18 @@
 ---
 
 ## フェーズ 10：UI/UX 不具合修正・再生音量統一・構造化操作＆実行ログ基盤
-- [ ] 横スクロールバー非表示不具合を修正する（`TimelineScrollView.qml` / 各タイムラインビュー）
+- [x] 横スクロールバー非表示不具合を修正する（`TimelineScrollView.qml` / 各タイムラインビュー）
   - 再生中・停止中（`autoFollow=false` 含む）を問わず、拡大時に `contentWidth` / `implicitWidth` が連動して横スクロールバーが必ず表示されるようにする
-- [ ] 全画面のウインドウ幅（最小 `820px`）におけるボタン・コントロールの右はみ出しを解消する（`ChordAnalysisView.qml` / `HandSplitView.qml` / `TempoAnalysisView.qml` / `TrackSyncView.qml` / `Main.qml`）
+- [x] 全画面のウインドウ幅（最小 `820px`）におけるボタン・コントロールの右はみ出しを解消する（`ChordAnalysisView.qml` / `HandSplitView.qml` / `TempoAnalysisView.qml` / `TrackSyncView.qml` / `Main.qml`）
   - 長い `RowLayout` を `Flow` レイアウトや適切な行分割へ見直し、画面幅に収まるレスポンシブ配置へ修正する
-- [ ] 再生機能を持つ全インターフェースでオーディオ音量とクリック音量を個別調節できるよう統一する（`ChordAnalysisView.qml` / `chord_bridge.py` / `audio_preview.py` 等）
+- [x] 再生機能を持つ全インターフェースでオーディオ音量とクリック音量を個別調節できるよう統一する（`ChordAnalysisView.qml` / `chord_bridge.py` / `audio_preview.py` 等）
   - コード検出＆編集タブ等の再生コントロールにも楽曲音量・クリック音量のスライダとミュートを追加する
-- [ ] 構造化セッション操作ログ・実行ログ基盤（`scripts/common/session_logger.py`）を実装し、`app.py` / 各ブリッジへ統合する
+- [x] 構造化セッション操作ログ・実行ログ基盤（`scripts/common/session_logger.py`）を実装し、`app.py` / 各ブリッジへ統合する
   - アプリ起動ごとに `logs/` 配下へタイムスタンプ付き別ファイル（操作ログ・実行ログ）を生成し、全行へミリ秒精度タイムスタンプおよび処理経過時間（`elapsed_ms`）を出力する
   - 操作ログに各ボタンクリック／操作回数および曖昧な表現の文脈特定に必要な操作対象・パラメータ変更・直前操作を記録する
   - 実行ログにスクリプト処理・コマンド呼び出し・エラー（ユーザー起因含む）と直前操作を記録する
   - ログ数が上限を超えた古いファイルを `.gz` 圧縮するローテーション処理と、操作回数／エラー集計ユーティリティを実装する
-- [ ] `./scripts/lint.sh --check` の通過および全タブの表示・スクロール・ログ出力・圧縮動作を確認する
+- [x] `./scripts/lint.sh --check` の通過および全タブの表示・スクロール・ログ出力・圧縮動作を確認する
 
 ---
 

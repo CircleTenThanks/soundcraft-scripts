@@ -21,127 +21,198 @@ ColumnLayout {
         Layout.fillWidth: true
         title: "コード検出設定 & ズーム"
 
-        RowLayout {
+        ColumnLayout {
             anchors.fill: parent
-            spacing: 8
+            spacing: 6
 
-            Label {
-                text: "対象トラック:"
-            }
-
-            ComboBox {
-                id: trackCombo
-
+            RowLayout {
                 Layout.fillWidth: true
-                currentIndex: root.chordBridge.selectedAudioTrackIndex
-                enabled: !root.chordBridge.busy
-                model: root.chordBridge.audioTrackLabels
-                onActivated: function (idx) {
-                    root.chordBridge.selectedAudioTrackIndex = idx;
+                spacing: 8
+
+                Label {
+                    text: "対象トラック:"
+                }
+
+                ComboBox {
+                    id: trackCombo
+
+                    Layout.fillWidth: true
+                    currentIndex: root.chordBridge.selectedAudioTrackIndex
+                    enabled: !root.chordBridge.busy
+                    model: root.chordBridge.audioTrackLabels
+                    onActivated: function (idx) {
+                        root.chordBridge.selectedAudioTrackIndex = idx;
+                    }
+                }
+
+                Button {
+                    enabled: !root.chordBridge.busy
+                    text: "トラック一覧を更新"
+                    onClicked: root.chordBridge.refreshTracks()
                 }
             }
 
-            Button {
-                enabled: !root.chordBridge.busy
-                text: "トラック一覧を更新"
-                onClicked: root.chordBridge.refreshTracks()
-            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
 
-            Button {
-                enabled: !root.chordBridge.busy
-                highlighted: true
-                text: root.chordBridge.busy ? "検出中..." : "コード検出を実行"
-                onClicked: root.chordBridge.analyzeChords()
-            }
+                Button {
+                    enabled: !root.chordBridge.busy
+                    highlighted: true
+                    text: root.chordBridge.busy ? "検出中..." : "コード検出を実行"
+                    onClicked: root.chordBridge.analyzeChords()
+                }
 
-            Button {
-                enabled: !root.chordBridge.busy && root.chordBridge.durationSec > 0
-                text: "JSON 保存"
-                onClicked: root.chordBridge.saveChordJson()
-            }
+                Button {
+                    enabled: !root.chordBridge.busy && root.chordBridge.durationSec > 0
+                    text: "JSON 保存"
+                    onClicked: root.chordBridge.saveChordJson()
+                }
 
-            Button {
-                enabled: !root.chordBridge.busy && root.chordBridge.durationSec > 0
-                highlighted: true
-                text: "マーカーに反映"
-                onClicked: root.chordBridge.applyToSoundCraftMarkers()
-            }
+                Button {
+                    enabled: !root.chordBridge.busy && root.chordBridge.durationSec > 0
+                    highlighted: true
+                    text: "マーカーに反映"
+                    onClicked: root.chordBridge.applyToSoundCraftMarkers()
+                }
 
-            Label {
-                font.pixelSize: 12
-                text: "ズーム:"
-            }
+                RowLayout {
+                    spacing: 6
 
-            Slider {
-                id: zoomSlider
+                    Label {
+                        font.pixelSize: 12
+                        text: "ズーム:"
+                    }
 
-                Layout.preferredWidth: 110
-                from: 1.0
-                to: 80.0
-                value: 1.0
-            }
+                    Slider {
+                        id: zoomSlider
 
-            Label {
-                Layout.preferredWidth: 42
-                font.pixelSize: 12
-                text: zoomSlider.value.toFixed(1) + "x"
+                        Layout.preferredWidth: 110
+                        from: 1.0
+                        to: 80.0
+                        value: 1.0
+                    }
+
+                    Label {
+                        Layout.preferredWidth: 42
+                        font.pixelSize: 12
+                        text: zoomSlider.value.toFixed(1) + "x"
+                    }
+                }
             }
         }
     }
 
     GroupBox {
         Layout.fillWidth: true
-        Layout.preferredHeight: 256
+        Layout.preferredHeight: 290
         title: "キートラック・コードトラック & 波形（ルーラー上下ドラッグでズーム / コードクリックで和音試聴・候補表示）"
 
         ColumnLayout {
             anchors.fill: parent
             spacing: 4
 
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
-                spacing: 10
+                spacing: 8
 
                 Button {
                     enabled: root.chordBridge.durationSec > 0
-                    text: root.chordBridge.playing ? "停止 (Space)" : "原曲再生 (Space)"
+                    text: root.chordBridge.playing ? "停止 (Space)" : "再生 (Space)"
                     onClicked: root.chordBridge.togglePlayback()
                 }
 
-                CheckBox {
-                    id: playWithChordsCheck
+                RowLayout {
+                    spacing: 4
 
-                    checked: root.chordBridge.playWithChords
-                    enabled: root.chordBridge.durationSec > 0
-                    text: "コード音も同時再生"
-                    onToggled: root.chordBridge.playWithChords = playWithChordsCheck.checked
+                    Label {
+                        font.pixelSize: 12
+                        text: "オーディオ:"
+                    }
+
+                    Slider {
+                        id: musicVolSlider
+
+                        Layout.preferredWidth: 72
+                        enabled: root.chordBridge.durationSec > 0
+                        from: 0.0
+                        to: 1.0
+                        value: root.chordBridge.musicVolume
+                        onMoved: root.chordBridge.musicVolume = musicVolSlider.value
+                    }
+
+                    CheckBox {
+                        id: musicMuteCheck
+
+                        checked: root.chordBridge.musicMuted
+                        enabled: root.chordBridge.durationSec > 0
+                        text: "M"
+                        ToolTip.text: "オーディオをミュート"
+                        ToolTip.visible: hovered
+                        onToggled: root.chordBridge.musicMuted = musicMuteCheck.checked
+                    }
                 }
 
-                Label {
-                    font.pixelSize: 12
-                    text: "コード音量:"
-                    visible: root.chordBridge.playWithChords
+                RowLayout {
+                    spacing: 4
+
+                    Label {
+                        font.pixelSize: 12
+                        text: "クリック:"
+                    }
+
+                    Slider {
+                        id: clickVolSlider
+
+                        Layout.preferredWidth: 72
+                        enabled: root.chordBridge.durationSec > 0
+                        from: 0.0
+                        to: 1.0
+                        value: root.chordBridge.clickVolume
+                        onMoved: root.chordBridge.clickVolume = clickVolSlider.value
+                    }
+
+                    CheckBox {
+                        id: clickMuteCheck
+
+                        checked: root.chordBridge.clickMuted
+                        enabled: root.chordBridge.durationSec > 0
+                        text: "M"
+                        ToolTip.text: "クリック音をミュート"
+                        ToolTip.visible: hovered
+                        onToggled: root.chordBridge.clickMuted = clickMuteCheck.checked
+                    }
                 }
 
-                Slider {
-                    id: chordVolSlider
+                RowLayout {
+                    spacing: 4
 
-                    Layout.preferredWidth: 80
-                    enabled: root.chordBridge.durationSec > 0 && root.chordBridge.playWithChords
-                    from: 0.0
-                    to: 1.0
-                    value: root.chordBridge.chordOverlayVolume
-                    visible: root.chordBridge.playWithChords
-                    onMoved: root.chordBridge.chordOverlayVolume = chordVolSlider.value
+                    CheckBox {
+                        id: playWithChordsCheck
+
+                        checked: root.chordBridge.playWithChords
+                        enabled: root.chordBridge.durationSec > 0
+                        text: "コード音:"
+                        onToggled: root.chordBridge.playWithChords = playWithChordsCheck.checked
+                    }
+
+                    Slider {
+                        id: chordVolSlider
+
+                        Layout.preferredWidth: 72
+                        enabled: root.chordBridge.durationSec > 0 && root.chordBridge.playWithChords
+                        from: 0.0
+                        to: 1.0
+                        value: root.chordBridge.chordOverlayVolume
+                        visible: root.chordBridge.playWithChords
+                        onMoved: root.chordBridge.chordOverlayVolume = chordVolSlider.value
+                    }
                 }
 
                 Label {
                     font.bold: true
-                    text: "推定キー: " + root.chordBridge.keyName + "  (BPM: " + root.chordBridge.bpm.toFixed(1) + ")"
-                }
-
-                Item {
-                    Layout.fillWidth: true
+                    padding: 4
+                    text: "推定キー: " + root.chordBridge.keyName + " (BPM: " + root.chordBridge.bpm.toFixed(1) + ")"
                 }
 
                 Button {
@@ -176,7 +247,9 @@ ColumnLayout {
                     id: timelineContent
 
                     height: trackScroll.availableHeight > 0 ? trackScroll.availableHeight : 176
+                    implicitWidth: width
                     width: Math.max(trackScroll.availableWidth, trackScroll.availableWidth * zoomSlider.value)
+                    onWidthChanged: trackScroll.syncContentWidth()
 
                     TimelineRuler {
                         id: ruler

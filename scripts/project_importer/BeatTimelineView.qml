@@ -182,7 +182,8 @@ Item {
                 id: timelineCol
 
                 height: Math.max(230, scrollView.height - 16)
-                width: Math.max(scrollView.width, scrollView.width * root.zoomFactor)
+                width: Math.max(scrollView.availableWidth, scrollView.availableWidth * root.zoomFactor)
+                onWidthChanged: scrollView.syncContentWidth()
 
                 // 1段目: ルーラー（クリックでシーク、上下ドラッグでズーム）
                 TimelineRuler {

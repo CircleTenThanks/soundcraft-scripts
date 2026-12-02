@@ -10,7 +10,29 @@ ScrollView {
     property real edgeMarginPx: 14.0
     property real playheadSec: 0.0
 
+    function syncContentWidth() {
+        const flick = root.contentItem as Flickable;
+        if (!flick) {
+            return 0;
+        }
+        const viewW = root.availableWidth > 0 ? root.availableWidth : root.width;
+        let innerW = 0;
+        if (flick.contentItem && flick.contentItem.children.length > 0) {
+            innerW = flick.contentItem.children[0].width;
+        }
+        const totalW = innerW > 0 ? Math.max(viewW, innerW) : Math.max(viewW, flick.contentWidth);
+        if (totalW > 0 && Math.abs(flick.contentWidth - totalW) > 0.5) {
+            flick.contentWidth = totalW;
+            const maxX = Math.max(0, totalW - viewW);
+            if (flick.contentX > maxX) {
+                flick.contentX = maxX;
+            }
+        }
+        return totalW;
+    }
+
     function ensurePlayheadVisible() {
+        const totalW = syncContentWidth();
         if (!root.autoFollow || root.durationSec <= 0) {
             return;
         }
@@ -19,16 +41,8 @@ ScrollView {
             return;
         }
         const viewW = root.availableWidth > 0 ? root.availableWidth : root.width;
-        let innerW = 0;
-        if (flick.contentItem && flick.contentItem.children.length > 0) {
-            innerW = flick.contentItem.children[0].width;
-        }
-        const totalW = Math.max(viewW, flick.contentWidth, innerW);
         if (viewW <= 0 || totalW <= viewW + 1) {
             return;
-        }
-        if (flick.contentWidth < totalW) {
-            flick.contentWidth = totalW;
         }
         const px = (root.playheadSec / root.durationSec) * totalW;
         const curX = flick.contentX;
@@ -46,6 +60,8 @@ ScrollView {
     ScrollBar.vertical.policy: ScrollBar.AlwaysOff
     clip: true
 
+    Component.onCompleted: syncContentWidth()
     onAutoFollowChanged: ensurePlayheadVisible()
     onPlayheadSecChanged: ensurePlayheadVisible()
+    onWidthChanged: syncContentWidth()
 }

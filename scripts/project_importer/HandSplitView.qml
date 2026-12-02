@@ -155,113 +155,121 @@ ColumnLayout {
             anchors.fill: parent
             spacing: 6
 
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
                 spacing: 8
 
-                Rectangle {
-                    color: "#3b82f6"
-                    height: 12
-                    radius: 2
-                    width: 12
+                RowLayout {
+                    spacing: 6
+
+                    Rectangle {
+                        color: "#3b82f6"
+                        height: 12
+                        radius: 2
+                        width: 12
+                    }
+
+                    Label {
+                        text: "右手 (RH)"
+                    }
+
+                    Rectangle {
+                        color: "#f97316"
+                        height: 12
+                        radius: 2
+                        width: 12
+                    }
+
+                    Label {
+                        text: "左手 (LH)"
+                    }
+
+                    Rectangle {
+                        border.color: "#facc15"
+                        border.width: 2
+                        color: "transparent"
+                        height: 12
+                        radius: 2
+                        width: 12
+                    }
+
+                    Label {
+                        text: "手動変更"
+                    }
                 }
 
-                Label {
-                    text: "右手 (RH)"
+                RowLayout {
+                    spacing: 6
+
+                    Label {
+                        text: "ズーム:"
+                    }
+
+                    Slider {
+                        id: zoomSlider
+
+                        Layout.preferredWidth: 100
+                        from: 1.0
+                        to: 80.0
+                        value: root.splitBridge.zoom
+                        onMoved: root.splitBridge.zoom = zoomSlider.value
+                    }
+
+                    Label {
+                        Layout.preferredWidth: 42
+                        font.pixelSize: 11
+                        text: root.splitBridge.zoom.toFixed(1) + "x"
+                    }
                 }
 
-                Rectangle {
-                    color: "#f97316"
-                    height: 12
-                    radius: 2
-                    width: 12
-                }
+                RowLayout {
+                    spacing: 6
 
-                Label {
-                    text: "左手 (LH)"
-                }
+                    Label {
+                        text: "小節:"
+                    }
 
-                Rectangle {
-                    border.color: "#facc15"
-                    border.width: 2
-                    color: "transparent"
-                    height: 12
-                    radius: 2
-                    width: 12
-                }
+                    SpinBox {
+                        id: barFromSpin
 
-                Label {
-                    text: "手動変更"
-                }
+                        Layout.preferredWidth: 68
+                        enabled: root.splitBridge.hasPlan
+                        from: 1
+                        to: 999
+                        value: 1
+                    }
 
-                Label {
-                    text: " | ズーム:"
-                }
+                    Label {
+                        text: "〜"
+                    }
 
-                Slider {
-                    id: zoomSlider
+                    SpinBox {
+                        id: barToSpin
 
-                    Layout.preferredWidth: 100
-                    from: 1.0
-                    to: 80.0
-                    value: root.splitBridge.zoom
-                    onMoved: root.splitBridge.zoom = zoomSlider.value
-                }
+                        Layout.preferredWidth: 68
+                        enabled: root.splitBridge.hasPlan
+                        from: 1
+                        to: 999
+                        value: 4
+                    }
 
-                Label {
-                    Layout.preferredWidth: 42
-                    font.pixelSize: 11
-                    text: root.splitBridge.zoom.toFixed(1) + "x"
-                }
+                    Button {
+                        enabled: root.splitBridge.hasPlan
+                        text: "RHへ"
+                        onClicked: root.splitBridge.assignBarRange(barFromSpin.value, barToSpin.value, "RH")
+                    }
 
-                Item {
-                    Layout.fillWidth: true
-                }
+                    Button {
+                        enabled: root.splitBridge.hasPlan
+                        text: "LHへ"
+                        onClicked: root.splitBridge.assignBarRange(barFromSpin.value, barToSpin.value, "LH")
+                    }
 
-                Label {
-                    text: "小節:"
-                }
-
-                SpinBox {
-                    id: barFromSpin
-
-                    Layout.preferredWidth: 68
-                    enabled: root.splitBridge.hasPlan
-                    from: 1
-                    to: 999
-                    value: 1
-                }
-
-                Label {
-                    text: "〜"
-                }
-
-                SpinBox {
-                    id: barToSpin
-
-                    Layout.preferredWidth: 68
-                    enabled: root.splitBridge.hasPlan
-                    from: 1
-                    to: 999
-                    value: 4
-                }
-
-                Button {
-                    enabled: root.splitBridge.hasPlan
-                    text: "RHへ"
-                    onClicked: root.splitBridge.assignBarRange(barFromSpin.value, barToSpin.value, "RH")
-                }
-
-                Button {
-                    enabled: root.splitBridge.hasPlan
-                    text: "LHへ"
-                    onClicked: root.splitBridge.assignBarRange(barFromSpin.value, barToSpin.value, "LH")
-                }
-
-                Button {
-                    enabled: root.splitBridge.hasPlan
-                    text: "リセット"
-                    onClicked: root.splitBridge.resetOverrides()
+                    Button {
+                        enabled: root.splitBridge.hasPlan
+                        text: "リセット"
+                        onClicked: root.splitBridge.resetOverrides()
+                    }
                 }
             }
 
@@ -319,7 +327,8 @@ ColumnLayout {
                         id: splitTimelineCol
 
                         height: Math.max(200, pianoScroll.height - 16)
-                        width: Math.max(pianoScroll.width, pianoScroll.width * root.splitBridge.zoom)
+                        width: Math.max(pianoScroll.availableWidth, pianoScroll.availableWidth * root.splitBridge.zoom)
+                        onWidthChanged: pianoScroll.syncContentWidth()
 
                         // 共通ルーラー（クリックでシーク、上下ドラッグでズーム）
                         TimelineRuler {

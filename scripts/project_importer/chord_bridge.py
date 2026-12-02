@@ -78,13 +78,17 @@ class ChordAnalysisBridge(QObject):
 
         self._playhead_sec = 0.0
         self._playing = False
+        self._music_volume = 0.8
+        self._music_muted = False
+        self._click_volume = 0.0
+        self._click_muted = True
         self._play_with_chords = True
         self._chord_overlay_volume = 0.75
         self._busy = False
 
         self._audio_player = AudioClickPreviewPlayer(self)
-        self._audio_player.set_music_volume(0.8, False)
-        self._audio_player.set_click_volume(0.0, True)
+        self._audio_player.set_music_volume(self._music_volume, self._music_muted)
+        self._audio_player.set_click_volume(self._click_volume, self._click_muted)
         self._audio_player.set_overlay_enabled(self._play_with_chords, self._chord_overlay_volume)
         self._audio_player.positionChanged.connect(self._on_audio_pos)
         self._audio_player.playingChanged.connect(self._on_audio_state)
@@ -329,6 +333,54 @@ class ChordAnalysisBridge(QObject):
     @Property(bool, notify=playbackChanged)
     def playing(self) -> bool:
         return self._playing
+
+    @Property(float, notify=playbackChanged)
+    def musicVolume(self) -> float:
+        return self._music_volume
+
+    @musicVolume.setter
+    def musicVolume(self, value: float) -> None:
+        val = max(0.0, min(1.0, float(value)))
+        if abs(self._music_volume - val) > 1e-6:
+            self._music_volume = val
+            self._audio_player.set_music_volume(val, self._music_muted)
+            self.playbackChanged.emit()
+
+    @Property(bool, notify=playbackChanged)
+    def musicMuted(self) -> bool:
+        return self._music_muted
+
+    @musicMuted.setter
+    def musicMuted(self, value: bool) -> None:
+        val = bool(value)
+        if self._music_muted != val:
+            self._music_muted = val
+            self._audio_player.set_music_volume(self._music_volume, val)
+            self.playbackChanged.emit()
+
+    @Property(float, notify=playbackChanged)
+    def clickVolume(self) -> float:
+        return self._click_volume
+
+    @clickVolume.setter
+    def clickVolume(self, value: float) -> None:
+        val = max(0.0, min(1.0, float(value)))
+        if abs(self._click_volume - val) > 1e-6:
+            self._click_volume = val
+            self._audio_player.set_click_volume(val, self._click_muted)
+            self.playbackChanged.emit()
+
+    @Property(bool, notify=playbackChanged)
+    def clickMuted(self) -> bool:
+        return self._click_muted
+
+    @clickMuted.setter
+    def clickMuted(self, value: bool) -> None:
+        val = bool(value)
+        if self._click_muted != val:
+            self._click_muted = val
+            self._audio_player.set_click_volume(self._click_volume, val)
+            self.playbackChanged.emit()
 
     @Property(bool, notify=playbackChanged)
     def playWithChords(self) -> bool:

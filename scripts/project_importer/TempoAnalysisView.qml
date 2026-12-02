@@ -27,57 +27,71 @@ ColumnLayout {
         Layout.fillWidth: true
         title: "対象オーディオトラック読み込み & ズーム"
 
-        RowLayout {
+        ColumnLayout {
             anchors.fill: parent
-            spacing: 8
+            spacing: 6
 
-            Label {
-                text: "対象トラック:"
-            }
-
-            ComboBox {
-                id: audioTrackCombo
-
+            RowLayout {
                 Layout.fillWidth: true
-                currentIndex: root.tempoBridge.selectedAudioTrackIndex
-                enabled: !root.tempoBridge.busy
-                model: root.tempoBridge.audioTrackLabels
-                onActivated: function (index) {
-                    root.tempoBridge.selectedAudioTrackIndex = index;
+                spacing: 8
+
+                Label {
+                    text: "対象トラック:"
+                }
+
+                ComboBox {
+                    id: audioTrackCombo
+
+                    Layout.fillWidth: true
+                    currentIndex: root.tempoBridge.selectedAudioTrackIndex
+                    enabled: !root.tempoBridge.busy
+                    model: root.tempoBridge.audioTrackLabels
+                    onActivated: function (index) {
+                        root.tempoBridge.selectedAudioTrackIndex = index;
+                    }
+                }
+
+                Button {
+                    enabled: !root.tempoBridge.busy
+                    text: "トラック一覧を更新"
+                    onClicked: root.tempoBridge.refreshTracks()
                 }
             }
 
-            Button {
-                enabled: !root.tempoBridge.busy
-                text: "トラック一覧を更新"
-                onClicked: root.tempoBridge.refreshTracks()
-            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
 
-            Button {
-                enabled: !root.tempoBridge.busy
-                highlighted: true
-                text: root.tempoBridge.busy ? "解析中..." : "テンポ解析"
-                onClicked: root.tempoBridge.analyzeFlac()
-            }
+                Button {
+                    enabled: !root.tempoBridge.busy
+                    highlighted: true
+                    text: root.tempoBridge.busy ? "解析中..." : "テンポ解析"
+                    onClicked: root.tempoBridge.analyzeFlac()
+                }
 
-            Label {
-                font.pixelSize: 12
-                text: "ズーム:"
-            }
+                RowLayout {
+                    spacing: 6
 
-            Slider {
-                id: zoomSlider
+                    Label {
+                        font.pixelSize: 12
+                        text: "ズーム:"
+                    }
 
-                Layout.preferredWidth: 120
-                from: 1.0
-                to: 80.0
-                value: 1.0
-            }
+                    Slider {
+                        id: zoomSlider
 
-            Label {
-                Layout.preferredWidth: 42
-                font.pixelSize: 12
-                text: zoomSlider.value.toFixed(1) + "x"
+                        Layout.preferredWidth: 120
+                        from: 1.0
+                        to: 80.0
+                        value: 1.0
+                    }
+
+                    Label {
+                        Layout.preferredWidth: 42
+                        font.pixelSize: 12
+                        text: zoomSlider.value.toFixed(1) + "x"
+                    }
+                }
             }
         }
     }
@@ -191,7 +205,7 @@ ColumnLayout {
         Layout.fillWidth: true
         title: "クリック音付き試聴 & SoundCraft 反映"
 
-        RowLayout {
+        Flow {
             anchors.fill: parent
             spacing: 10
 
@@ -203,55 +217,60 @@ ColumnLayout {
 
             Label {
                 font.family: Qt.platform.os === "osx" ? "Menlo" : "monospace"
+                padding: 4
                 text: root.formatTime(root.tempoBridge.playheadSec) + " / " + root.formatTime(root.tempoBridge.durationSec)
             }
 
-            Label {
-                text: "楽曲:"
+            RowLayout {
+                spacing: 6
+
+                Label {
+                    text: "オーディオ:"
+                }
+
+                Slider {
+                    id: musicVolSlider
+
+                    Layout.preferredWidth: 85
+                    from: 0.0
+                    to: 1.0
+                    value: root.tempoBridge.musicVolume
+                    onMoved: root.tempoBridge.musicVolume = musicVolSlider.value
+                }
+
+                CheckBox {
+                    id: musicMuteCheck
+
+                    checked: root.tempoBridge.musicMuted
+                    text: "ミュート"
+                    onToggled: root.tempoBridge.musicMuted = musicMuteCheck.checked
+                }
             }
 
-            Slider {
-                id: musicVolSlider
+            RowLayout {
+                spacing: 6
 
-                Layout.preferredWidth: 85
-                from: 0.0
-                to: 1.0
-                value: root.tempoBridge.musicVolume
-                onMoved: root.tempoBridge.musicVolume = musicVolSlider.value
-            }
+                Label {
+                    text: "クリック:"
+                }
 
-            CheckBox {
-                id: musicMuteCheck
+                Slider {
+                    id: clickVolSlider
 
-                checked: root.tempoBridge.musicMuted
-                text: "ミュート"
-                onToggled: root.tempoBridge.musicMuted = musicMuteCheck.checked
-            }
+                    Layout.preferredWidth: 85
+                    from: 0.0
+                    to: 1.0
+                    value: root.tempoBridge.clickVolume
+                    onMoved: root.tempoBridge.clickVolume = clickVolSlider.value
+                }
 
-            Label {
-                text: "クリック:"
-            }
+                CheckBox {
+                    id: clickMuteCheck
 
-            Slider {
-                id: clickVolSlider
-
-                Layout.preferredWidth: 85
-                from: 0.0
-                to: 1.0
-                value: root.tempoBridge.clickVolume
-                onMoved: root.tempoBridge.clickVolume = clickVolSlider.value
-            }
-
-            CheckBox {
-                id: clickMuteCheck
-
-                checked: root.tempoBridge.clickMuted
-                text: "ミュート"
-                onToggled: root.tempoBridge.clickMuted = clickMuteCheck.checked
-            }
-
-            Item {
-                Layout.fillWidth: true
+                    checked: root.tempoBridge.clickMuted
+                    text: "ミュート"
+                    onToggled: root.tempoBridge.clickMuted = clickMuteCheck.checked
+                }
             }
 
             Button {

@@ -9,6 +9,7 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.qml_host import run_qml_app
+from scripts.common.session_logger import SessionLogger
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.project_importer.chord_bridge import ChordAnalysisBridge
 from scripts.project_importer.logic import (
@@ -73,13 +74,22 @@ class ProjectImporterBridge(QObject):
 
         self._busy = False
         self._log_text = ""
+        self._session_logger = SessionLogger()
 
         self._logAppended.connect(self._on_log_appended)
         self._taskFinished.connect(self._on_task_finished)
         self._instrumentsLoaded.connect(self._on_instruments_loaded)
 
     def _append_log(self, message: str) -> None:
+        level = "ERROR" if ("エラー" in message or "失敗" in message) else "INFO"
+        self._session_logger.log_exec(level, message)
         self._logAppended.emit(message)
+
+    @Slot(str, str)
+    @Slot(str, str, str)
+    def logUiAction(self, tab: str, control: str, detail: str = "") -> None:
+        """GUI 上のボタンクリック・タブ切替等の操作ログを記録する。"""
+        self._session_logger.log_ui_action(tab, control, detail)
 
     @Slot(str)
     def _on_log_appended(self, message: str) -> None:
@@ -244,6 +254,7 @@ class ProjectImporterBridge(QObject):
     @Slot()
     def addMediaRow(self) -> None:
         """素材ファイル入力行を 1 行追加する。"""
+        self._session_logger.log_ui_action("素材インポート", "addMediaRow")
         self._media_items.append(_empty_media_item())
         self.mediaItemsChanged.emit()
 
@@ -252,6 +263,7 @@ class ProjectImporterBridge(QObject):
         """指定インデックスの素材ファイル入力行を削除する（残り 1 行時はクリア）。"""
         if not (0 <= index < len(self._media_items)):
             return
+        self._session_logger.log_ui_action("素材インポート", "removeMediaRow", f"index={index}")
         if len(self._media_items) <= 1:
             self._media_items[0] = _empty_media_item()
         else:
@@ -430,6 +442,7 @@ class ProjectImporterBridge(QObject):
         """入力された全素材・トラック名・音源・初期音量を SoundCraft へ反映する。"""
         if self._busy:
             return
+        self._session_logger.log_ui_action("素材インポート", "applyToSoundCraft")
 
         specs: list[MediaImportSpec] = []
         for item in self._media_items:
@@ -461,33 +474,34 @@ class ProjectImporterBridge(QObject):
 
         def worker() -> None:
             try:
-                client = SoundCraftClient(port=port)
-                try:
-                    import_media_assets(
-                        client,
-                        specs,
-                        instrument_plugin_id=plugin_id,
-                        instrument_preset_path=preset_path,
-                        audio_volume_db=audio_vol,
-                        midi_volume_db=midi_vol,
-                        log_cb=self._append_log,
-                    )
-                except SoundCraftError as exc:
-                    if client.is_connected():
-                        raise
-                    self._append_log(
-                        f"接続エラーが発生したため SoundCraft を再起動して再試行します: {exc}"
-                    )
-                    client.restart()
-                    import_media_assets(
-                        client,
-                        specs,
-                        instrument_plugin_id=plugin_id,
-                        instrument_preset_path=preset_path,
-                        audio_volume_db=audio_vol,
-                        midi_volume_db=midi_vol,
-                        log_cb=self._append_log,
-                    )
+                with self._session_logger.measure("素材インポート: SoundCraft へ反映"):
+                    client = SoundCraftClient(port=port)
+                    try:
+                        import_media_assets(
+                            client,
+                            specs,
+                            instrument_plugin_id=plugin_id,
+                            instrument_preset_path=preset_path,
+                            audio_volume_db=audio_vol,
+                            midi_volume_db=midi_vol,
+                            log_cb=self._append_log,
+                        )
+                    except SoundCraftError as exc:
+                        if client.is_connected():
+                            raise
+                        self._append_log(
+                            f"接続エラーが発生したため SoundCraft を再起動して再試行します: {exc}"
+                        )
+                        client.restart()
+                        import_media_assets(
+                            client,
+                            specs,
+                            instrument_plugin_id=plugin_id,
+                            instrument_preset_path=preset_path,
+                            audio_volume_db=audio_vol,
+                            midi_volume_db=midi_vol,
+                            log_cb=self._append_log,
+                        )
             except (FileNotFoundError, ValueError, SoundCraftError, OSError) as exc:
                 self._append_log(f"エラー: {exc}")
             except Exception as exc:

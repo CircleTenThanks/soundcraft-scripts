@@ -30,6 +30,8 @@ ApplicationWindow {
 
             Layout.fillWidth: true
             onCurrentIndexChanged: {
+                const tabNames = ["素材インポート", "音声テンポ解析", "トラック同期", "左右手分離", "コード検出"];
+                window.bridge.logUiAction("Main", "tab_change", tabNames[tabBar.currentIndex] || String(tabBar.currentIndex));
                 if (tabBar.currentIndex === 1) {
                     window.tempoBridge.refreshTracks();
                 } else if (tabBar.currentIndex === 2) {

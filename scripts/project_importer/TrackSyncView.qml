@@ -89,49 +89,53 @@ ColumnLayout {
             anchors.fill: parent
             spacing: 8
 
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
                 spacing: 8
 
-                Label {
-                    text: "MIDI ノート倍率補正:"
-                }
+                RowLayout {
+                    spacing: 6
 
-                ComboBox {
-                    id: scaleCombo
-
-                    Layout.preferredWidth: 260
-                    currentIndex: root.syncBridge.scaleModeIndex
-                    enabled: !root.syncBridge.busy
-                    model: ["そのまま (1.0x)", "2 倍にする (2.0x: 60→120BPM 等)", "0.5 倍にする (0.5x)", "任意テンポから変換 (録音BPM指定)"]
-                    onActivated: function (idx) {
-                        root.syncBridge.scaleModeIndex = idx;
+                    Label {
+                        text: "MIDI ノート倍率補正:"
                     }
-                }
 
-                Label {
-                    text: "録音時 BPM:"
-                    visible: root.syncBridge.scaleModeIndex === 3
-                }
+                    ComboBox {
+                        id: scaleCombo
 
-                TextField {
-                    id: recordedBpmField
-
-                    Layout.preferredWidth: 76
-                    enabled: !root.syncBridge.busy
-                    placeholderText: "120.0"
-                    selectByMouse: true
-                    text: root.syncBridge.recordedBpm.toFixed(1)
-                    visible: root.syncBridge.scaleModeIndex === 3
-                    validator: DoubleValidator {
-                        bottom: 20.0
-                        decimals: 2
-                        top: 400.0
+                        Layout.preferredWidth: 250
+                        currentIndex: root.syncBridge.scaleModeIndex
+                        enabled: !root.syncBridge.busy
+                        model: ["そのまま (1.0x)", "2 倍にする (2.0x: 60→120BPM 等)", "0.5 倍にする (0.5x)", "任意テンポから変換 (録音BPM指定)"]
+                        onActivated: function (idx) {
+                            root.syncBridge.scaleModeIndex = idx;
+                        }
                     }
-                    onEditingFinished: {
-                        const v = parseFloat(recordedBpmField.text);
-                        if (!isNaN(v)) {
-                            root.syncBridge.recordedBpm = v;
+
+                    Label {
+                        text: "録音時 BPM:"
+                        visible: root.syncBridge.scaleModeIndex === 3
+                    }
+
+                    TextField {
+                        id: recordedBpmField
+
+                        Layout.preferredWidth: 72
+                        enabled: !root.syncBridge.busy
+                        placeholderText: "120.0"
+                        selectByMouse: true
+                        text: root.syncBridge.recordedBpm.toFixed(1)
+                        visible: root.syncBridge.scaleModeIndex === 3
+                        validator: DoubleValidator {
+                            bottom: 20.0
+                            decimals: 2
+                            top: 400.0
+                        }
+                        onEditingFinished: {
+                            const v = parseFloat(recordedBpmField.text);
+                            if (!isNaN(v)) {
+                                root.syncBridge.recordedBpm = v;
+                            }
                         }
                     }
                 }
@@ -141,62 +145,66 @@ ColumnLayout {
                     text: "選択対象トラックのノートを変換"
                     onClicked: root.syncBridge.scaleTargetNotes()
                 }
-
-                Item {
-                    Layout.fillWidth: true
-                }
             }
 
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
-                spacing: 12
+                spacing: 10
 
-                Label {
-                    text: "前後探索範囲 (拍):"
+                RowLayout {
+                    spacing: 6
+
+                    Label {
+                        text: "前後探索範囲 (拍):"
+                    }
+
+                    SpinBox {
+                        id: searchSpin
+
+                        enabled: !root.syncBridge.busy
+                        from: 1
+                        to: 64
+                        value: Math.round(root.syncBridge.searchBeats)
+                        onValueModified: root.syncBridge.searchBeats = searchSpin.value
+                    }
                 }
 
-                SpinBox {
-                    id: searchSpin
+                RowLayout {
+                    spacing: 6
 
-                    enabled: !root.syncBridge.busy
-                    from: 1
-                    to: 64
-                    value: Math.round(root.syncBridge.searchBeats)
-                    onValueModified: root.syncBridge.searchBeats = searchSpin.value
+                    Label {
+                        text: "類似度閾値 (%):"
+                    }
+
+                    SpinBox {
+                        id: simSpin
+
+                        enabled: !root.syncBridge.busy
+                        from: 20
+                        to: 90
+                        stepSize: 5
+                        value: Math.round(root.syncBridge.similarityThreshold * 100)
+                        onValueModified: root.syncBridge.similarityThreshold = simSpin.value / 100.0
+                    }
                 }
 
-                Label {
-                    text: "類似度閾値 (%):"
-                }
+                RowLayout {
+                    spacing: 6
 
-                SpinBox {
-                    id: simSpin
+                    Label {
+                        text: "微調整基準:"
+                    }
 
-                    enabled: !root.syncBridge.busy
-                    from: 20
-                    to: 90
-                    stepSize: 5
-                    value: Math.round(root.syncBridge.similarityThreshold * 100)
-                    onValueModified: root.syncBridge.similarityThreshold = simSpin.value / 100.0
-                }
+                    ComboBox {
+                        id: refineModeCombo
 
-                Item {
-                    Layout.fillWidth: true
-                }
-
-                Label {
-                    text: "微調整基準:"
-                }
-
-                ComboBox {
-                    id: refineModeCombo
-
-                    Layout.preferredWidth: 230
-                    currentIndex: root.syncBridge.refineModeIndex
-                    enabled: !root.syncBridge.busy
-                    model: root.syncBridge.refineModeLabels
-                    onActivated: function (index) {
-                        root.syncBridge.refineModeIndex = index;
+                        Layout.preferredWidth: 230
+                        currentIndex: root.syncBridge.refineModeIndex
+                        enabled: !root.syncBridge.busy
+                        model: root.syncBridge.refineModeLabels
+                        onActivated: function (index) {
+                            root.syncBridge.refineModeIndex = index;
+                        }
                     }
                 }
             }
