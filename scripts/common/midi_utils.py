@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import mido
+import numpy as np
+import soundfile as sf
 
 from scripts.common.soundcraft_client import SoundCraftClient
 
@@ -320,3 +322,81 @@ def scale_midi_tracks_via_smf(
         )
 
     return created_tracks
+
+
+def render_midi_file_to_wav(
+    midi_path: str | Path,
+    out_wav: str | Path,
+    *,
+    sample_rate: int = 44100,
+    trim_leading_silence_sec: float = 0.25,
+) -> tuple[Path, float]:
+    """SMF (.mid) を軽量ピアノシンセで WAV へ合成し、(出力パス, 秒数) を返す。"""
+    src = Path(midi_path).expanduser().resolve()
+    out = Path(out_wav).expanduser().resolve()
+    mid = mido.MidiFile(str(src))
+    tpb = max(1, int(mid.ticks_per_beat))
+
+    # テンポマップとノート収集 (秒単位)
+    merged = mido.merge_tracks(mid.tracks)
+    tempo_us = 500_000
+    cur_sec = 0.0
+    active: dict[tuple[int, int], list[tuple[float, int]]] = {}
+    notes: list[tuple[float, float, int, int]] = []
+
+    for msg in merged:
+        if msg.time > 0:
+            cur_sec += mido.tick2second(msg.time, tpb, tempo_us)
+        if msg.is_meta and msg.type == "set_tempo":
+            tempo_us = int(msg.tempo)
+        elif msg.type == "note_on" and msg.velocity > 0:
+            active.setdefault((msg.channel, msg.note), []).append((cur_sec, int(msg.velocity)))
+        elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+            key = (msg.channel, msg.note)
+            stack = active.get(key)
+            if stack:
+                s_sec, vel = stack.pop(0)
+                notes.append((s_sec, max(s_sec + 0.05, cur_sec), int(msg.note), vel))
+
+    for (_, pitch), stack in active.items():
+        for s_sec, vel in stack:
+            notes.append((s_sec, s_sec + 0.35, int(pitch), vel))
+
+    if not notes:
+        buf = np.zeros(sample_rate, dtype=np.float32)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out), buf[:, np.newaxis], sample_rate, subtype="PCM_24")
+        return out, 1.0
+
+    min_start = min(n[0] for n in notes)
+    shift = max(0.0, min_start - max(0.0, float(trim_leading_silence_sec)))
+    shifted_notes = [(max(0.0, s - shift), max(0.05, e - shift), p, v) for s, e, p, v in notes]
+    max_end = max(e for _, e, _, _ in shifted_notes) + 0.25
+    total_samples = max(sample_rate // 2, int(round(max_end * sample_rate)))
+    buf = np.zeros(total_samples, dtype=np.float32)
+
+    att = max(1, int(0.005 * sample_rate))
+    rel = max(1, int(0.03 * sample_rate))
+    for s_sec, e_sec, pitch, vel in shifted_notes:
+        s_idx = max(0, int(round(s_sec * sample_rate)))
+        e_idx = min(total_samples, max(s_idx + 1, int(round((e_sec + 0.08) * sample_rate))))
+        dur = e_idx - s_idx
+        t = np.arange(dur, dtype=np.float32) / float(sample_rate)
+        freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        omega = 2.0 * np.pi * freq
+        wave = np.sin(omega * t) + 0.45 * np.sin(2.0 * omega * t) + 0.18 * np.sin(3.0 * omega * t)
+        env = np.exp(-t * 3.5).astype(np.float32)
+        if dur > att:
+            env[:att] *= np.linspace(0.0, 1.0, att, dtype=np.float32)
+        r_len = min(rel, dur)
+        env[-r_len:] *= np.linspace(1.0, 0.0, r_len, dtype=np.float32)
+        amp = (vel / 127.0) * 0.25
+        buf[s_idx:e_idx] += (amp * env * wave).astype(np.float32)
+
+    peak = float(np.max(np.abs(buf))) if buf.size > 0 else 0.0
+    if peak > 0.9:
+        buf = buf * (0.9 / peak)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out), buf[:, np.newaxis], sample_rate, subtype="PCM_24")
+    return out, float(total_samples) / float(sample_rate)

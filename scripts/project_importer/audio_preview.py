@@ -61,6 +61,10 @@ class AudioClickPreviewPlayer(QObject):
         self._pump_timer.setInterval(20)
         self._pump_timer.timeout.connect(self._on_pump)
 
+    def is_playing(self) -> bool:
+        """現在再生中かどうかを返す。"""
+        return self._playing
+
     def load_audio(self, audio_path: str | Path, beat_times: list[float]) -> None:
         """FLAC 等の音声ファイルを読み込み、拍位置に合わせてクリック音を生成する。"""
         self.stop()

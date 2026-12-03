@@ -8,8 +8,10 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
+from scripts.common.midi_utils import render_midi_file_to_wav
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.pattern_dataset import (
     PatternDatasetStore,
     record_session_to_datasets,
@@ -25,6 +27,8 @@ class DatasetBridge(QObject):
     selectionChanged = Signal()
     prereqChanged = Signal()
     statsChanged = Signal()
+    patternsChanged = Signal()
+    playbackChanged = Signal()
     busyChanged = Signal()
 
     _sessionLoaded = Signal(object)
@@ -49,11 +53,15 @@ class DatasetBridge(QObject):
         self._audio_labels: list[str] = ["(オーディオトラック未取得)"]
         self._rh_labels: list[str] = ["(RH トラック未取得)"]
         self._lh_labels: list[str] = ["(LH トラック未取得)"]
+        self._midi_track_items: list[dict[str, Any]] = []
+        self._melody_labels: list[str] = ["(除外なし)"]
 
         saved = get_ui_section("dataset")
         self._sel_audio = 0
         self._sel_rh = 0
         self._sel_lh = 0
+        self._sel_melody = 0
+        self._mask_top_melody = bool(saved.get("mask_top_melody", True))
         self._use_piano_audio_input = False
         self._sel_piano_audio = 0
         self._piano_audio_path = str(saved.get("piano_audio_path", ""))
@@ -64,12 +72,24 @@ class DatasetBridge(QObject):
         self._prereq_items: list[dict[str, Any]] = []
         self._prereq_ok = False
         self._registered_songs: list[dict[str, Any]] = []
+        self._selected_song_id: str = ""
+        self._selected_song_patterns: list[dict[str, Any]] = []
         self._stats_text = "登録済みデータはまだありません。"
         self._busy = False
+
+        self._preview_player = AudioClickPreviewPlayer(parent=self)
+        self._playing_clip_key: str = ""
+        self._preview_player.playingChanged.connect(self._on_preview_playing_changed)
 
         self._sessionLoaded.connect(self._on_session_loaded)
         self._taskFinished.connect(self._on_task_finished)
         self._refresh_store_stats()
+
+    @Slot(bool)
+    def _on_preview_playing_changed(self, playing: bool) -> None:
+        if not playing:
+            self._playing_clip_key = ""
+        self.playbackChanged.emit()
 
     def _log_ui(self, control: str, detail: str = "") -> None:
         if self._log_ui_cb is not None:
@@ -88,11 +108,50 @@ class DatasetBridge(QObject):
         cov = ", ".join(f"{k}:{v}" for k, v in stats["quality_coverage"].items()) or "なし"
         self._stats_text = (
             f"登録曲数: {stats['song_count']} 曲 / "
-            f"アレンジパターン: {stats['arrange_pattern_count']} 件 / "
-            f"ベロシティ抑揚パターン: {stats['velocity_pattern_count']} 件\n"
+            f"パターンMIDI: {stats['arrange_pattern_count']} 件 "
+            f"(採用: {stats.get('approved_pattern_count', stats['arrange_pattern_count'])} 件) / "
+            f"ベロシティ抑揚: {stats['velocity_pattern_count']} 件\n"
             f"コード品質カバレッジ: {cov}"
         )
         self.statsChanged.emit()
+        if not self._selected_song_id and songs:
+            self._selected_song_id = str(songs[0]["song_id"])
+        elif self._selected_song_id and not any(
+            s["song_id"] == self._selected_song_id for s in songs
+        ):
+            self._selected_song_id = str(songs[0]["song_id"]) if songs else ""
+        self._refresh_selected_song_patterns()
+
+    def _refresh_selected_song_patterns(self) -> None:
+        if not self._selected_song_id:
+            self._selected_song_patterns = []
+            self.patternsChanged.emit()
+            return
+        recs = self._store.list_song_patterns(self._selected_song_id)
+        rows: list[dict[str, Any]] = []
+        for r in recs:
+            tags_str = ", ".join(r.atmosphere_tags[:3]) if r.atmosphere_tags else "-"
+            lead_str = f"先行 {r.lead_in_beats:.2f}拍" if r.lead_in_beats > 0.05 else "先頭から"
+            rows.append(
+                {
+                    "song_id": r.song_id,
+                    "segment_index": r.segment_index,
+                    "chord": r.chord,
+                    "key_name": r.key_name,
+                    "duration_beats": r.duration_beats,
+                    "lead_label": lead_str,
+                    "atmosphere": tags_str,
+                    "note_count": len(r.notes),
+                    "clip_midi_path": r.clip_midi_path,
+                    "has_clip": bool(
+                        r.clip_midi_path and (self._store.arrange_dir / r.clip_midi_path).is_file()
+                    ),
+                    "status": r.status,
+                    "clip_key": f"{r.song_id}:{r.segment_index}",
+                }
+            )
+        self._selected_song_patterns = rows
+        self.patternsChanged.emit()
 
     @Slot(object)
     def _on_session_loaded(self, session: Any) -> None:
@@ -115,6 +174,29 @@ class DatasetBridge(QObject):
         )
         self._rh_labels = list(midi_lbls)
         self._lh_labels = list(midi_lbls)
+        self._melody_labels = ["(除外なし)", *midi_lbls] if self._midi_tracks else ["(除外なし)"]
+
+        has_rh_lh = any("RH" in str(t.get("name", "")) for t in self._midi_tracks) and any(
+            "LH" in str(t.get("name", "")) for t in self._midi_tracks
+        )
+        items: list[dict[str, Any]] = []
+        for idx, t in enumerate(self._midi_tracks):
+            tname = str(t.get("name", "MIDI"))
+            auto_chk = (
+                ("RH" in tname or "LH" in tname)
+                if has_rh_lh
+                else (idx == 0 and not t.get("muted", False))
+            )
+            items.append(
+                {
+                    "id": int(t["id"]),
+                    "name": tname,
+                    "checked": bool(auto_chk),
+                }
+            )
+        if items and not any(it["checked"] for it in items):
+            items[0]["checked"] = True
+        self._midi_track_items = items
 
         self._sel_audio = 0
         self._sel_rh = next(
@@ -159,9 +241,13 @@ class DatasetBridge(QObject):
             if 0 <= self._sel_piano_audio < len(self._audio_tracks)
             else None
         )
+        selected_mids = [
+            int(it["id"]) for it in self._midi_track_items if bool(it.get("checked", False))
+        ]
         res = validate_recording_prerequisites(
             self._session,
             audio_track_id=aid,
+            midi_track_ids=selected_mids or None,
             rh_track_id=rid,
             lh_track_id=lid,
             chord_json_path=self._chord_json_path or None,
@@ -172,6 +258,112 @@ class DatasetBridge(QObject):
         self._prereq_items = res.items
         self._prereq_ok = res.ok
         self.prereqChanged.emit()
+
+    @Property("QVariantList", notify=tracksChanged)
+    def midiTrackItems(self) -> list[dict[str, Any]]:
+        return self._midi_track_items
+
+    @Property("QStringList", notify=tracksChanged)
+    def melodyTrackLabels(self) -> list[str]:
+        return self._melody_labels
+
+    @Property(int, notify=selectionChanged)
+    def selectedMelodyTrackIndex(self) -> int:
+        return self._sel_melody
+
+    @selectedMelodyTrackIndex.setter
+    def selectedMelodyTrackIndex(self, value: int) -> None:
+        if self._sel_melody != value:
+            self._sel_melody = value
+            self.selectionChanged.emit()
+
+    @Property(bool, notify=selectionChanged)
+    def maskTopMelody(self) -> bool:
+        return self._mask_top_melody
+
+    @maskTopMelody.setter
+    def maskTopMelody(self, value: bool) -> None:
+        v = bool(value)
+        if self._mask_top_melody != v:
+            self._mask_top_melody = v
+            self.selectionChanged.emit()
+            self._save_state()
+
+    @Slot(int, bool)
+    def setMidiTrackChecked(self, index: int, checked: bool) -> None:
+        if 0 <= index < len(self._midi_track_items):
+            self._midi_track_items[index]["checked"] = bool(checked)
+            self.tracksChanged.emit()
+            self._evaluate_prereq()
+
+    @Property("QVariantList", notify=patternsChanged)
+    def selectedSongPatterns(self) -> list[dict[str, Any]]:
+        return self._selected_song_patterns
+
+    @Property(str, notify=patternsChanged)
+    def selectedSongId(self) -> str:
+        return self._selected_song_id
+
+    @Property(str, notify=playbackChanged)
+    def playingClipKey(self) -> str:
+        return self._playing_clip_key
+
+    @Slot(str)
+    def selectRegisteredSong(self, song_id: str) -> None:
+        clean = str(song_id).strip()
+        if self._selected_song_id != clean:
+            self._selected_song_id = clean
+            self._refresh_selected_song_patterns()
+
+    @Slot(str, int)
+    def previewPatternClip(self, song_id: str, segment_index: int) -> None:
+        """個別収録パターン MIDI ファイルをシンセ合成して試聴再生／停止する。"""
+        key = f"{song_id}:{segment_index}"
+        if self._playing_clip_key == key and self._preview_player.is_playing():
+            self._preview_player.stop()
+            self._playing_clip_key = ""
+            self.playbackChanged.emit()
+            return
+
+        recs = self._store.list_song_patterns(song_id)
+        target = next((r for r in recs if r.segment_index == int(segment_index)), None)
+        if target is None or not target.clip_midi_path:
+            self._log_cb("試聴対象のパターン MIDI ファイルが見つかりません。")
+            return
+        mid_path = self._store.arrange_dir / target.clip_midi_path
+        if not mid_path.is_file():
+            self._log_cb(f"試聴ファイルが存在しません: {mid_path.name}")
+            return
+
+        wav_out = WORK_DIR / "preview_pattern_clip.wav"
+        render_midi_file_to_wav(mid_path, wav_out, trim_leading_silence_sec=0.25)
+        self._preview_player.load_audio(wav_out, [])
+        self._preview_player.set_music_volume(0.85, False)
+        self._preview_player.set_click_volume(0.0, True)
+        self._playing_clip_key = key
+        self._preview_player.play()
+        self.playbackChanged.emit()
+        self._log_ui("previewPatternClip", key)
+
+    @Slot(str, int)
+    def togglePatternStatus(self, song_id: str, segment_index: int) -> None:
+        """個別パターンの採用 (approved) / 除外 (rejected) を切り替える。"""
+        recs = self._store.list_song_patterns(song_id)
+        target = next((r for r in recs if r.segment_index == int(segment_index)), None)
+        if target is None:
+            return
+        next_status = "rejected" if target.status != "rejected" else "approved"
+        if self._store.set_pattern_status(song_id, segment_index, next_status):
+            self._log_ui("togglePatternStatus", f"{song_id}:{segment_index}={next_status}")
+            self._refresh_store_stats()
+
+    @Slot(str, int)
+    def deletePatternClip(self, song_id: str, segment_index: int) -> None:
+        """個別パターンと対応するパターン MIDI ファイルを削除する。"""
+        if self._store.delete_pattern(song_id, segment_index):
+            self._log_ui("deletePatternClip", f"{song_id}:{segment_index}")
+            self._log_cb(f"パターン {song_id} #{segment_index + 1} を削除しました。")
+            self._refresh_store_stats()
 
     @Property("QStringList", notify=tracksChanged)
     def audioTrackLabels(self) -> list[str]:
@@ -381,16 +573,15 @@ class DatasetBridge(QObject):
             return
 
         aid = int(self._audio_tracks[self._sel_audio]["id"])
-        rid = (
-            int(self._midi_tracks[self._sel_rh]["id"])
-            if not self._use_piano_audio_input and 0 <= self._sel_rh < len(self._midi_tracks)
+        selected_mids = [
+            int(it["id"]) for it in self._midi_track_items if bool(it.get("checked", False))
+        ]
+        mel_id = (
+            int(self._midi_tracks[self._sel_melody - 1]["id"])
+            if 1 <= self._sel_melody <= len(self._midi_tracks)
             else None
         )
-        lid = (
-            int(self._midi_tracks[self._sel_lh]["id"])
-            if not self._use_piano_audio_input and 0 <= self._sel_lh < len(self._midi_tracks)
-            else None
-        )
+        mask_top = self._mask_top_melody
         paid = (
             int(self._audio_tracks[self._sel_piano_audio]["id"])
             if self._use_piano_audio_input and 0 <= self._sel_piano_audio < len(self._audio_tracks)
@@ -415,8 +606,9 @@ class DatasetBridge(QObject):
                 record_session_to_datasets(
                     client,
                     audio_track_id=aid,
-                    rh_track_id=rid,
-                    lh_track_id=lid,
+                    midi_track_ids=selected_mids or None,
+                    melody_track_id=mel_id,
+                    mask_top_melody=mask_top,
                     song_title=title,
                     chord_json_path=json_p,
                     use_piano_audio_input=use_audio,
