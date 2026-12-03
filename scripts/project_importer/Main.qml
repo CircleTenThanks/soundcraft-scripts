@@ -15,6 +15,7 @@ ApplicationWindow {
     property string currentMenuTitle: "素材インポート＆音源設定"
     property bool sidebarVisible: true
 
+    required property var arrangeBridge
     required property var bridge
     required property var chordBridge
     required property var datasetBridge
@@ -34,7 +35,8 @@ ApplicationWindow {
             "split": 5,
             "quantize": 6,
             "chord": 7,
-            "dataset": 8
+            "dataset": 8,
+            "arrange_gen": 9
         };
         const items = window.bridge.menuItems || [];
         let found = null;
@@ -55,7 +57,7 @@ ApplicationWindow {
         if (stackMap[menuId] !== undefined) {
             window.activeStackIndex = stackMap[menuId];
         } else {
-            window.activeStackIndex = 9;
+            window.activeStackIndex = 10;
         }
         if (menuId === "tempo") {
             window.tempoBridge.refreshTracks();
@@ -71,6 +73,8 @@ ApplicationWindow {
             window.chordBridge.refreshTracks();
         } else if (menuId === "dataset") {
             window.datasetBridge.refreshSessionAndStats();
+        } else if (menuId === "arrange_gen") {
+            window.arrangeBridge.refreshSessionAndPresets();
         }
     }
 
@@ -533,6 +537,10 @@ ApplicationWindow {
 
                     DatasetManagerView {
                         datasetBridge: window.datasetBridge
+                    }
+
+                    ArrangeGeneratorView {
+                        arrangeBridge: window.arrangeBridge
                     }
 
                     PlaceholderView {

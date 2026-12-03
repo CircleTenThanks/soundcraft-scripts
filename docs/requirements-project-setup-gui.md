@@ -61,7 +61,7 @@
 | 4. 楽曲構造解析（コード・調） | コード検出＆コード・キー編集 | 実装済み | `ChordAnalysisView.qml` / `chord_bridge.py` / `chord_analyzer.py` | `コード`, `和音`, `オンコード`, `分数コード`, `転調`, `キー`, `調`, `マーカー`, `Chords`, `Key`, `付点`, `分割`, `結合`, `先読み`, `鍵盤`, `Chord Assistant`, `Editor` |
 | 4. 楽曲構造解析（コード・調） | 主旋律・ベース骨格抽出＆検証 | **実装予定 (ブランク)** | `PlaceholderView.qml` | `メロディ`, `主旋律`, `ベース`, `骨格`, `ボーカル`, `抽出` |
 | 5. アレンジ学習・自動生成 | パターン＆抑揚データセット収録・管理 | 実装済み（LOOP/オフセット改定対象） | `DatasetManagerView.qml` / `dataset_bridge.py` / `pattern_dataset.py` | `データセット`, `パターン`, `収録`, `学習`, `蓄積`, `ループ`, `アルペジオ`, `装飾音`, `オフセット`, `試聴`, `品質選別` |
-| 5. アレンジ学習・自動生成 | ピアノアレンジ自動生成 | **実装予定 (ブランク)** | `ArrangeGeneratorView.qml` / `arrange_bridge.py` / `arrange_generator.py` | `自動生成`, `アレンジ`, `ピアノ編曲`, `伴奏生成`, `DP`, `生成`, `候補差し替え` |
+| 5. アレンジ学習・自動生成 | ピアノアレンジ自動生成 | 実装済み | `ArrangeGeneratorView.qml` / `arrange_bridge.py` / `arrange_generator.py` | `自動生成`, `アレンジ`, `ピアノ編曲`, `伴奏生成`, `DP`, `生成`, `候補差し替え` |
 | 5. アレンジ学習・自動生成 | MusicXML / 楽譜エクスポート | **実装予定 (ブランク)** | `PlaceholderView.qml` | `楽譜`, `譜面`, `MusicXML`, `スコア`, `書き出し` |
 | 6. システム・運用分析 | 操作ログ・検索ワード統計ビューア | **実装予定 (ブランク)** | `PlaceholderView.qml` | `ログ`, `統計`, `検索ワード`, `使用頻度`, `エラー解析`, `分析` |
 

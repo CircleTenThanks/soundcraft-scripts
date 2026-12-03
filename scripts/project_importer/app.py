@@ -12,6 +12,7 @@ from scripts.common.qml_host import run_qml_app
 from scripts.common.session_logger import SessionLogger
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import clear_ui_state, get_ui_section, update_ui_section
+from scripts.project_importer.arrange_bridge import ArrangeGeneratorBridge
 from scripts.project_importer.chord_bridge import ChordAnalysisBridge
 from scripts.project_importer.dataset_bridge import DatasetBridge
 from scripts.project_importer.logic import (
@@ -299,10 +300,10 @@ MENU_CATALOG: list[dict[str, Any]] = [
         "title": "ピアノアレンジ自動生成",
         "description": (
             "主旋律・ベース・コード進行・原曲ダイナミクスと蓄積データセットから"
-            "ピアノ伴奏を自動生成します（実装予定）。"
+            "ピアノ伴奏を自動生成します。"
         ),
         "tags": ["自動生成", "アレンジ", "ピアノ編曲", "伴奏生成", "DP", "生成", "候補差し替え"],
-        "planned": True,
+        "planned": False,
     },
     {
         "id": "musicxml_export",
@@ -940,6 +941,11 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
+    arrange_bridge = ArrangeGeneratorBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
@@ -953,6 +959,7 @@ def main() -> int:
             "quantizeBridge": quantize_bridge,
             "datasetBridge": dataset_bridge,
             "transcribeBridge": transcribe_bridge,
+            "arrangeBridge": arrange_bridge,
         },
         app_name="SoundCraft Project Importer",
     )
