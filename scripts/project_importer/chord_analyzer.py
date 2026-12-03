@@ -96,6 +96,18 @@ class ChordCandidate:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class SimilarConfirmedProposal:
+    """楽曲内の既出確定区間から抽出した類似コード＆確定長提案。"""
+
+    chord: str
+    duration_beats: float
+    ref_segment_index: int
+    ref_bar_label: str
+    score: float
+    reason: str
+
+
 @dataclass
 class ChordSegment:
     """タイムライン上の 1 つのコード区間（小数拍対応）。"""
@@ -2474,3 +2486,266 @@ def restore_chords_from_soundcraft(
     refresh_all_candidates_with_context(res)
     compute_chord_suspect_scores(res)
     return res
+
+
+def _format_segment_bar_label(start_beat: float, beats_per_bar: int) -> str:
+    bpb = max(1, int(beats_per_bar))
+    bar_num = int(start_beat // bpb) + 1
+    beat_in_bar = (start_beat % bpb) + 1.0
+    if abs(beat_in_bar - round(beat_in_bar)) < 0.05:
+        return f"{bar_num}.{int(round(beat_in_bar))}"
+    return f"{bar_num}.{beat_in_bar:.2f}"
+
+
+def _aggregate_beat_score_vector(
+    beat_top_scores: list[dict[str, float]],
+    start_beat: float,
+    end_beat: float,
+) -> dict[str, float]:
+    """拍範囲 [start_beat, end_beat) のコードスコア分布を重み付き集計する。"""
+    if not beat_top_scores or end_beat <= start_beat:
+        return {}
+    n_beats = len(beat_top_scores)
+    lo = max(0, int(math.floor(start_beat)))
+    hi = min(n_beats, int(math.ceil(end_beat)))
+    if hi <= lo:
+        return {}
+    acc: dict[str, float] = {}
+    weight_sum = 0.0
+    for b in range(lo, hi):
+        overlap = min(end_beat, float(b + 1)) - max(start_beat, float(b))
+        if overlap <= 1e-6:
+            continue
+        weight_sum += overlap
+        for cname, sc in beat_top_scores[b].items():
+            acc[cname] = acc.get(cname, 0.0) + float(sc) * overlap
+    if weight_sum <= 1e-6:
+        return {}
+    return {k: v / weight_sum for k, v in acc.items()}
+
+
+def _cosine_dict_similarity(a: dict[str, float], b: dict[str, float]) -> float:
+    if not a or not b:
+        return 0.0
+    common = set(a) & set(b)
+    if not common:
+        return 0.0
+    dot = sum(a[k] * b[k] for k in common)
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    if na <= 1e-9 or nb <= 1e-9:
+        return 0.0
+    return max(0.0, min(1.0, dot / (na * nb)))
+
+
+def find_similar_confirmed_chords(
+    result: ChordAnalysisResult,
+    seg_index: int,
+    *,
+    max_results: int = 6,
+) -> list[SimilarConfirmedProposal]:
+    """選択区間と音響特徴・長さが類似する既出確定済み区間からコード＆長さ提案を抽出する。"""
+    segments = result.segments
+    if not segments or not (0 <= seg_index < len(segments)):
+        return []
+    bound = result.edited_until_index
+    if bound < 0:
+        return []
+
+    cur = segments[seg_index]
+    cur_dur = max(0.25, float(cur.end_beat - cur.start_beat))
+    bpb = max(1, int(result.beats_per_bar))
+    total_beats = max(float(s.end_beat) for s in segments)
+    cur_cand_map = {c.chord: float(c.score) for c in cur.detected_candidates}
+
+    best_by_key: dict[tuple[str, int], SimilarConfirmedProposal] = {}
+
+    for i in range(min(bound + 1, len(segments))):
+        if i == seg_index:
+            continue
+        ref = segments[i]
+        if ref.predicted_by_edit:
+            continue
+        ref_dur = max(0.25, float(ref.end_beat - ref.start_beat))
+
+        # 1. 長さの類似度（同程度長、または現在区間から切り出し可能な場合＋小節内拍位置一致）
+        direct_len_sim = max(0.0, 1.0 - abs(cur_dur - ref_dur) / max(cur_dur, ref_dur, 0.5))
+        len_sim = direct_len_sim
+        if cur_dur > ref_dur + 0.1 and direct_len_sim < 0.72:
+            len_sim = 0.72
+        if abs((cur.start_beat % bpb) - (ref.start_beat % bpb)) < 0.15:
+            len_sim = min(1.0, len_sim + 0.12)
+
+        # 2. 音響特徴の類似度（beat_top_scores ベクトル優先、無ければ候補/原検出フォールバック）
+        audio_sim = 0.0
+        if result.beat_top_scores:
+            vec_ref = _aggregate_beat_score_vector(
+                result.beat_top_scores, ref.start_beat, ref.end_beat
+            )
+            win_end = min(total_beats, cur.start_beat + ref_dur)
+            vec_cur = _aggregate_beat_score_vector(result.beat_top_scores, cur.start_beat, win_end)
+            audio_sim = _cosine_dict_similarity(vec_ref, vec_cur)
+        if audio_sim <= 0.0:
+            if ref.chord in cur_cand_map:
+                audio_sim = cur_cand_map[ref.chord]
+            elif cur.original_chord and ref.original_chord == cur.original_chord:
+                audio_sim = 0.85
+
+        if ref.chord in cur_cand_map:
+            audio_sim = min(1.0, 0.75 * audio_sim + 0.25 * cur_cand_map[ref.chord])
+
+        # 3. 前方コード進行文脈の一致
+        ctx_sim = 0.0
+        if i >= 1 and seg_index >= 1 and segments[i - 1].chord == segments[seg_index - 1].chord:
+            ctx_sim = 0.75
+            if i >= 2 and seg_index >= 2 and segments[i - 2].chord == segments[seg_index - 2].chord:
+                ctx_sim = 1.0
+
+        total_score = min(1.0, 0.45 * audio_sim + 0.35 * len_sim + 0.20 * ctx_sim)
+        if total_score < 0.35:
+            continue
+
+        bar_lbl = _format_segment_bar_label(ref.start_beat, bpb)
+        reasons = [f"小節 {bar_lbl}", f"{ref_dur:.2f}拍"]
+        if ctx_sim >= 0.75:
+            reasons.append("前進行一致")
+        elif abs(cur_dur - ref_dur) <= 0.15:
+            reasons.append("同長")
+        if audio_sim >= 0.75:
+            reasons.append("音響類似")
+
+        prop = SimilarConfirmedProposal(
+            chord=ref.chord,
+            duration_beats=round(ref_dur, 4),
+            ref_segment_index=i,
+            ref_bar_label=bar_lbl,
+            score=round(total_score, 3),
+            reason=" / ".join(reasons),
+        )
+        dedup_key = (ref.chord, round(ref_dur * 100))
+        prev = best_by_key.get(dedup_key)
+        if prev is None or prop.score > prev.score:
+            best_by_key[dedup_key] = prop
+
+    proposals = sorted(best_by_key.values(), key=lambda p: p.score, reverse=True)
+    return proposals[:max_results]
+
+
+def apply_confirmed_chord_and_length(
+    result: ChordAnalysisResult,
+    seg_index: int,
+    chord_name: str,
+    target_duration_beats: float,
+    *,
+    auto_predict_ahead: bool = True,
+) -> dict[str, Any]:
+    """既出確定コードと長さを同時に選択区間へ反映し、必要に応じ分割または後続境界を調整する。"""
+    segments = result.segments
+    if not segments or not (0 <= seg_index < len(segments)):
+        raise IndexError("指定されたコード区間インデックスが範囲外です。")
+
+    clean = str(chord_name).strip()
+    if not clean:
+        raise ValueError("コード名が空です。")
+
+    cur = segments[seg_index]
+    total_beats = max(float(s.end_beat) for s in segments)
+    dur_beats = max(0.25, float(target_duration_beats))
+    target_end = min(total_beats, round(float(cur.start_beat) + dur_beats, 4))
+    diff = target_end - float(cur.end_beat)
+
+    action = "exact"
+    absorbed = 0
+
+    if diff < -0.05 and (target_end - float(cur.start_beat)) >= 0.2:
+        # 参照長の方が短いため、余剰分を後ろの未確定区間として分割する
+        mid_sec = beat_to_sec(result.beat_times, target_end, result.duration_sec)
+        left_cands = _candidates_from_beat_scores(
+            result.beat_top_scores, cur.start_beat, target_end, cur.detected_candidates
+        )
+        right_cands = _candidates_from_beat_scores(
+            result.beat_top_scores, target_end, cur.end_beat, cur.detected_candidates
+        )
+        left = ChordSegment(
+            start_sec=cur.start_sec,
+            end_sec=mid_sec,
+            start_beat=cur.start_beat,
+            end_beat=target_end,
+            chord=clean,
+            confidence=1.0,
+            original_chord=cur.original_chord,
+            predicted_by_edit=False,
+            was_split=True,
+            detected_candidates=left_cands,
+        )
+        right = ChordSegment(
+            start_sec=mid_sec,
+            end_sec=cur.end_sec,
+            start_beat=target_end,
+            end_beat=cur.end_beat,
+            chord=right_cands[0].chord if right_cands else cur.chord,
+            confidence=cur.confidence,
+            original_chord=cur.original_chord,
+            predicted_by_edit=False,
+            was_split=True,
+            detected_candidates=right_cands,
+        )
+        segments[seg_index : seg_index + 1] = [left, right]
+        if seg_index <= result.edited_until_index:
+            result.edited_until_index += 1
+        action = "split"
+
+    elif diff > 0.05 and seg_index + 1 < len(segments):
+        # 参照長の方が長いため、target_end に達するまで後続区間を吸収・境界調整する
+        new_end_sec = beat_to_sec(result.beat_times, target_end, result.duration_sec)
+        j = seg_index + 1
+        while j < len(segments) and float(segments[j].end_beat) <= target_end + 0.05:
+            absorbed += 1
+            j += 1
+        if absorbed > 0:
+            del segments[seg_index + 1 : seg_index + 1 + absorbed]
+            if result.edited_until_index > seg_index:
+                result.edited_until_index = max(seg_index, result.edited_until_index - absorbed)
+
+        # target_end を跨いで残った後続区間があれば開始位置を target_end へ詰める
+        if seg_index + 1 < len(segments):
+            nxt = segments[seg_index + 1]
+            if float(nxt.start_beat) < target_end - 1e-4:
+                nxt.start_beat = target_end
+                nxt.start_sec = new_end_sec
+                nxt.was_split = True
+                nxt.detected_candidates = _candidates_from_beat_scores(
+                    result.beat_top_scores,
+                    nxt.start_beat,
+                    nxt.end_beat,
+                    nxt.detected_candidates,
+                )
+
+        cur.chord = clean
+        cur.end_beat = target_end
+        cur.end_sec = new_end_sec
+        cur.confidence = 1.0
+        cur.predicted_by_edit = False
+        cur.was_merged = absorbed > 0
+        action = "extend"
+    else:
+        cur.chord = clean
+        cur.confidence = 1.0
+        cur.predicted_by_edit = False
+
+    result.edited_until_index = max(result.edited_until_index, seg_index)
+    predicted_count = 0
+    if auto_predict_ahead:
+        predicted_count = len(apply_edit_trend_ahead(result))
+    refresh_all_candidates_with_context(result)
+    compute_chord_suspect_scores(result)
+
+    applied_len = round(
+        float(segments[seg_index].end_beat) - float(segments[seg_index].start_beat), 4
+    )
+    return {
+        "action": action,
+        "absorbed": absorbed,
+        "predicted_count": predicted_count,
+        "applied_duration_beats": applied_len,
+    }

@@ -333,14 +333,38 @@ ColumnLayout {
                                 }
 
                                 MouseArea {
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
                                     anchors.fill: parent
                                     cursorShape: root.chordBridge.splitMode ? Qt.CrossCursor : Qt.PointingHandCursor
                                     enabled: !root.chordBridge.splitMode
-                                    onClicked: {
+                                    onClicked: mouse => {
                                         root.forceActiveFocus();
                                         root.chordBridge.selectSegment(segBlock.index);
+                                        if (mouse.button === Qt.RightButton) {
+                                            chordContextMenu.targetSegIndex = segBlock.index;
+                                            chordContextMenu.targetChord = segBlock.modelData.chord;
+                                            chordContextMenu.popup();
+                                        }
                                     }
                                 }
+                            }
+                        }
+
+                        Menu {
+                            id: chordContextMenu
+
+                            property string targetChord: ""
+                            property int targetSegIndex: -1
+
+                            MenuItem {
+                                text: chordContextMenu.targetChord ? ("コードをコピー (" + chordContextMenu.targetChord + ")") : "コードをコピー"
+                                onTriggered: root.chordBridge.copySegmentChord(chordContextMenu.targetSegIndex)
+                            }
+
+                            MenuItem {
+                                enabled: root.chordBridge.hasCopiedChord
+                                text: root.chordBridge.hasCopiedChord ? ("コードを貼り付け (" + root.chordBridge.copiedChord + ")") : "コードを貼り付け"
+                                onTriggered: root.chordBridge.pasteChordToSegment(chordContextMenu.targetSegIndex)
                             }
                         }
 
@@ -462,13 +486,21 @@ ColumnLayout {
                             }
 
                             MouseArea {
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
                                 anchors.fill: parent
                                 cursorShape: Qt.SplitHCursor
                                 hoverEnabled: true
                                 onClicked: mouse => {
+                                    root.forceActiveFocus();
+                                    if (mouse.button === Qt.RightButton) {
+                                        const dur = Math.max(0.01, root.chordBridge.durationSec);
+                                        const rawSec = Math.max(0.0, Math.min(dur, (mouse.x / Math.max(1, width)) * dur));
+                                        const tolSec = Math.max(0.15, (14.0 / Math.max(1, width)) * dur);
+                                        root.chordBridge.mergeBoundaryAtSec(rawSec, tolSec);
+                                        return;
+                                    }
                                     splitHoverOverlay.updateSnapFromX(mouse.x);
                                     if (splitHoverOverlay.hoverSegIndex >= 0 && splitHoverOverlay.hoverSnapSec >= 0) {
-                                        root.forceActiveFocus();
                                         root.chordBridge.splitSegmentAtSec(splitHoverOverlay.hoverSegIndex, splitHoverOverlay.hoverSnapSec);
                                     }
                                 }
@@ -714,23 +746,141 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 4
 
-                TabBar {
-                    id: assistantTabBar
-
+                RowLayout {
                     Layout.fillWidth: true
-                    currentIndex: root.chordBridge.assistantTabIndex
-                    onCurrentIndexChanged: root.chordBridge.setAssistantTab(assistantTabBar.currentIndex)
+                    spacing: 6
 
-                    TabButton {
-                        text: "Detected (検出)"
+                    TabBar {
+                        id: assistantTabBar
+
+                        Layout.fillWidth: true
+                        currentIndex: root.chordBridge.assistantTabIndex
+                        onCurrentIndexChanged: root.chordBridge.setAssistantTab(assistantTabBar.currentIndex)
+
+                        TabButton {
+                            text: "Detected (検出)"
+                        }
+
+                        TabButton {
+                            text: "Editor (構成選択)"
+                        }
+
+                        TabButton {
+                            text: "Chord Assistant (進行予測)"
+                        }
                     }
 
-                    TabButton {
-                        text: "Editor (構成選択)"
+                    Button {
+                        ToolTip.delay: 300
+                        ToolTip.text: "直前のコード変更・長さ変更を元に戻す"
+                        ToolTip.visible: hovered
+                        enabled: root.chordBridge.canUndoEdit
+                        text: "元に戻す"
+                        onClicked: root.chordBridge.undoLastChordEdit()
                     }
+                }
 
-                    TabButton {
-                        text: "Chord Assistant (進行予測)"
+                // 既出確定区間からの類似コード＆長さ同時提案（Detected タブ時のみ表示）
+                Rectangle {
+                    Layout.fillWidth: true
+                    border.color: "#3e4a66"
+                    border.width: 1
+                    color: "#1f2533"
+                    implicitHeight: Math.min(160, similarCol.implicitHeight + 12)
+                    radius: 4
+                    visible: root.chordBridge.assistantTabIndex === 0 && root.chordBridge.similarConfirmedProposals.length > 0
+
+                    ColumnLayout {
+                        id: similarCol
+
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        spacing: 4
+
+                        Label {
+                            Layout.fillWidth: true
+                            color: "#9ec5ff"
+                            font.bold: true
+                            font.pixelSize: 11
+                            text: "既出確定コードからの提案（コード＋長さ同時反映）"
+                        }
+
+                        ListView {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.min(115, root.chordBridge.similarConfirmedProposals.length * 32)
+                            clip: true
+                            model: root.chordBridge.similarConfirmedProposals
+                            spacing: 2
+
+                            delegate: Rectangle {
+                                id: simRow
+
+                                required property int index
+                                required property var modelData
+
+                                color: "#283044"
+                                height: 28
+                                radius: 3
+                                width: ListView.view.width
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 6
+                                    anchors.rightMargin: 6
+                                    spacing: 6
+
+                                    Rectangle {
+                                        Layout.fillHeight: true
+                                        Layout.margins: 2
+                                        Layout.preferredWidth: 74
+                                        color: simRow.modelData.barColor
+                                        radius: 2
+
+                                        Label {
+                                            anchors.centerIn: parent
+                                            color: "#1b1c22"
+                                            font.bold: true
+                                            font.pixelSize: 12
+                                            text: simRow.modelData.chord
+                                        }
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        color: "#cbd5f0"
+                                        elide: Text.ElideRight
+                                        font.pixelSize: 10
+                                        text: simRow.modelData.reason || ""
+                                    }
+
+                                    Label {
+                                        Layout.preferredWidth: 36
+                                        color: "#e2e8f0"
+                                        font.pixelSize: 11
+                                        horizontalAlignment: Text.AlignRight
+                                        text: Math.round(simRow.modelData.score * 100) + "%"
+                                    }
+
+                                    Button {
+                                        Layout.preferredHeight: 22
+                                        highlighted: true
+                                        text: "コード+長さ適用"
+                                        onClicked: root.chordBridge.applySimilarConfirmedProposal(simRow.modelData.chord, simRow.modelData.durationBeats, simRow.modelData.refIndex)
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.bottom: parent.bottom
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 116
+                                    anchors.top: parent.top
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.chordBridge.previewChord(simRow.modelData.chord)
+                                    onDoubleClicked: root.chordBridge.applySimilarConfirmedProposal(simRow.modelData.chord, simRow.modelData.durationBeats, simRow.modelData.refIndex)
+                                }
+                            }
+                        }
                     }
                 }
 

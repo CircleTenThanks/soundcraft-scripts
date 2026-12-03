@@ -15,6 +15,17 @@ Canvas {
     signal seekRequested(real sec)
     signal zoomChangedRequested(real newZoom)
 
+    function _findScrollView() {
+        let p = rulerCanvas.parent;
+        while (p) {
+            if (typeof p.setPendingZoomAnchor === "function") {
+                return p;
+            }
+            p = p.parent;
+        }
+        return null;
+    }
+
     height: 28
 
     onBeatTimesChanged: requestPaint()
@@ -129,6 +140,8 @@ Canvas {
     MouseArea {
         id: rulerMouse
 
+        property real anchorRatio: 0.0
+        property real anchorViewportX: 0.0
         property real dragStartY: 0
         property real dragStartZoom: 1.0
         property bool moved: false
@@ -148,6 +161,10 @@ Canvas {
                 rulerMouse.moved = true;
             }
             if (rulerMouse.moved) {
+                const sv = rulerCanvas._findScrollView();
+                if (sv) {
+                    sv.setPendingZoomAnchor(rulerMouse.anchorRatio, rulerMouse.anchorViewportX);
+                }
                 const nextZoom = Math.max(rulerCanvas.minZoom, Math.min(rulerCanvas.maxZoom, rulerMouse.dragStartZoom * Math.exp(dy * 0.015)));
                 rulerCanvas.zoomChangedRequested(nextZoom);
             }
@@ -157,6 +174,9 @@ Canvas {
             rulerCanvas.forceActiveFocus();
             rulerMouse.dragStartY = mapToItem(null, mouse.x, mouse.y).y;
             rulerMouse.dragStartZoom = rulerCanvas.zoomFactor;
+            rulerMouse.anchorRatio = rulerCanvas.width > 0 ? Math.max(0.0, Math.min(1.0, mouse.x / rulerCanvas.width)) : 0.0;
+            const sv = rulerCanvas._findScrollView();
+            rulerMouse.anchorViewportX = sv ? mapToItem(sv, mouse.x, 0).x : mouse.x;
             rulerMouse.moved = false;
         }
 

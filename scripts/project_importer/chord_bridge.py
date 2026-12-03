@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,14 @@ from scripts.project_importer.chord_analyzer import (
     _candidates_from_beat_scores,
     analyze_audio_chords,
     apply_chords_to_soundcraft_markers,
+    apply_confirmed_chord_and_length,
     apply_edit_trend_ahead,
     beat_to_sec,
     build_chord_name_from_parts,
     chord_name_to_midi_pitches,
     chord_preview_midi_notes,
     compute_chord_suspect_scores,
+    find_similar_confirmed_chords,
     parse_chord_to_editor_parts,
     recommend_next_chords_from_context,
     refresh_all_candidates_with_context,
@@ -113,6 +116,8 @@ class ChordAnalysisBridge(QObject):
         self._editor_type_index = 0
         self._editor_tensions: list[str] = []
         self._editor_bass_index = 0
+        self._copied_chord: str = ""
+        self._undo_stack: list[tuple[list[ChordSegment], int, int]] = []
         self._editor_history: list[dict[str, Any]] = []
         self._editor_history_pos = -1
 
@@ -458,6 +463,77 @@ class ChordAnalysisBridge(QObject):
             }
             for c in cands
         ]
+
+    @Property("QVariantList", notify=selectionChanged)
+    def similarConfirmedProposals(self) -> list[dict[str, Any]]:
+        """既出確定区間からの類似コード＆確定長さ同時提案リストを返す。"""
+        if not self._result or self._selected_segment_index < 0:
+            return []
+        props = find_similar_confirmed_chords(self._result, self._selected_segment_index)
+        return [
+            {
+                "chord": p.chord,
+                "durationBeats": p.duration_beats,
+                "refIndex": p.ref_segment_index,
+                "refBarLabel": p.ref_bar_label,
+                "score": p.score,
+                "barColor": _candidate_bar_color(p.score),
+                "reason": p.reason,
+            }
+            for p in props
+        ]
+
+    @Property(bool, notify=selectionChanged)
+    def canUndoEdit(self) -> bool:
+        """直前のコード・境界編集を取り消せるかどうかを返す。"""
+        return bool(self._undo_stack)
+
+    @Property(str, notify=selectionChanged)
+    def copiedChord(self) -> str:
+        """コンテキストメニューでコピー済みのコード名を返す。"""
+        return self._copied_chord
+
+    @Property(bool, notify=selectionChanged)
+    def hasCopiedChord(self) -> bool:
+        """貼り付け可能なコピー済みコードがあるかどうかを返す。"""
+        return bool(self._copied_chord)
+
+    @Slot(int)
+    def copySegmentChord(self, seg_index: int) -> None:
+        """指定区間のコード名をクリップボード（アプリ内バッファ）へコピーする。"""
+        if not self._result or not (0 <= seg_index < len(self._result.segments)):
+            return
+        chord = str(self._result.segments[seg_index].chord).strip()
+        if not chord:
+            return
+        self._copied_chord = chord
+        self.selectionChanged.emit()
+        self._log_ui("copySegmentChord", f"seg={seg_index + 1},chord={chord}")
+        self._log_cb(f"区間 {seg_index + 1} のコード「{chord}」をコピーしました。")
+
+    @Slot(int)
+    def pasteChordToSegment(self, seg_index: int) -> None:
+        """コピー済みのコードを指定区間へ貼り付け確定する。"""
+        if not self._copied_chord or not self._result:
+            return
+        if not (0 <= seg_index < len(self._result.segments)):
+            return
+        self._selected_segment_index = seg_index
+        self._log_ui("pasteChordToSegment", f"seg={seg_index + 1},chord={self._copied_chord}")
+        self.applyChordToSelectedSegment(self._copied_chord)
+
+    def _push_undo_snapshot(self) -> None:
+        if not self._result:
+            return
+        self._undo_stack.append(
+            (
+                copy.deepcopy(self._result.segments),
+                int(self._result.edited_until_index),
+                int(self._selected_segment_index),
+            )
+        )
+        if len(self._undo_stack) > 30:
+            self._undo_stack.pop(0)
 
     @Property(float, notify=playbackChanged)
     def playheadSec(self) -> float:
@@ -833,6 +909,7 @@ class ChordAnalysisBridge(QObject):
             "applyChordToSelectedSegment",
             f"seg={self._selected_segment_index + 1},chord={clean}",
         )
+        self._push_undo_snapshot()
         seg.chord = clean
         seg.confidence = 1.0
         seg.predicted_by_edit = False
@@ -854,6 +931,68 @@ class ChordAnalysisBridge(QObject):
         self._log_cb(msg)
         for line in self._result.last_predict_trace:
             self._log_cb(f"  [先読み] {line}")
+
+    @Slot(str, float, int)
+    def applySimilarConfirmedProposal(
+        self,
+        chord_name: str,
+        duration_beats: float,
+        ref_index: int = -1,
+    ) -> None:
+        """既出確定区間のコード名と確定済み長さを選択区間へ同時に反映する。"""
+        seg = self._get_selected_segment()
+        if seg is None or not self._result:
+            return
+        clean = str(chord_name).strip()
+        if not clean:
+            return
+        self._log_ui(
+            "applySimilarConfirmedProposal",
+            f"seg={self._selected_segment_index + 1},chord={clean},"
+            f"dur={duration_beats:.3f},ref={ref_index + 1}",
+        )
+        self._push_undo_snapshot()
+        info = apply_confirmed_chord_and_length(
+            self._result,
+            self._selected_segment_index,
+            clean,
+            duration_beats,
+            auto_predict_ahead=self._auto_predict_ahead,
+        )
+        self._rebuild_chord_overlay()
+        self.segmentsChanged.emit()
+        self.selectionChanged.emit()
+        self.previewChord(clean)
+        msg = (
+            f"区間 {self._selected_segment_index + 1} へ既出確定提案"
+            f"「{clean} ({info['applied_duration_beats']:.2f}拍)」を適用しました"
+            f"（処理={info['action']}"
+        )
+        if info["absorbed"] > 0:
+            msg += f", 吸収={info['absorbed']}区間"
+        if info["predicted_count"] > 0:
+            msg += f", 先読み更新={info['predicted_count']}区間"
+        msg += "）。"
+        self._log_cb(msg)
+
+    @Slot()
+    def undoLastChordEdit(self) -> None:
+        """直前のコード適用・長さ同時適用・分割を取り消す。"""
+        if not self._result or not self._undo_stack:
+            return
+        prev_segs, prev_bound, prev_sel = self._undo_stack.pop()
+        self._result.segments = prev_segs
+        self._result.edited_until_index = prev_bound
+        self._selected_segment_index = (
+            prev_sel if 0 <= prev_sel < len(prev_segs) else min(0, len(prev_segs) - 1)
+        )
+        refresh_all_candidates_with_context(self._result)
+        compute_chord_suspect_scores(self._result)
+        self._rebuild_chord_overlay()
+        self.segmentsChanged.emit()
+        self.selectionChanged.emit()
+        self._log_ui("undoLastChordEdit", f"seg={self._selected_segment_index + 1}")
+        self._log_cb("直前のコード編集・長さ変更を取り消しました。")
 
     @Slot()
     def confirmUpToSelected(self) -> None:
@@ -980,14 +1119,11 @@ class ChordAnalysisBridge(QObject):
         snapped_beat = round(raw_beat * div) / float(div)
         self._split_segment_at_beat(seg_index, snapped_beat, source="splitAtHoverGrid")
 
-    @Slot()
-    def mergeSelectedWithNext(self) -> None:
-        """選択中の区間を次の区間と結合する。"""
-        if not self._result:
+    def _merge_segment_with_next(self, idx: int, *, source: str) -> None:
+        """指定インデックスの区間を直後の区間と結合する共通処理。"""
+        if not self._result or idx < 0 or idx + 1 >= len(self._result.segments):
             return
-        idx = self._selected_segment_index
-        if idx < 0 or idx + 1 >= len(self._result.segments):
-            return
+        self._push_undo_snapshot()
         cur = self._result.segments[idx]
         nxt = self._result.segments[idx + 1]
         prev_range = (
@@ -1009,6 +1145,7 @@ class ChordAnalysisBridge(QObject):
             self._result.edited_until_index = max(idx, self._result.edited_until_index - 1)
         else:
             self._result.edited_until_index = max(self._result.edited_until_index, idx)
+        self._selected_segment_index = idx
         predicted_count = 0
         if self._auto_predict_ahead:
             predicted_count = len(apply_edit_trend_ahead(self._result))
@@ -1018,7 +1155,7 @@ class ChordAnalysisBridge(QObject):
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
         self._log_ui(
-            "mergeSelectedWithNext",
+            source,
             f"seg={idx + 1},range={cur.start_beat:.2f}-{cur.end_beat:.2f}",
         )
         msg = f"区間 {idx + 1} と {idx + 2} ({prev_range}) を結合しました。"
@@ -1027,6 +1164,28 @@ class ChordAnalysisBridge(QObject):
         self._log_cb(msg)
         for line in self._result.last_predict_trace:
             self._log_cb(f"  [先読み] {line}")
+
+    @Slot()
+    def mergeSelectedWithNext(self) -> None:
+        """選択中の区間を次の区間と結合する。"""
+        self._merge_segment_with_next(self._selected_segment_index, source="mergeSelectedWithNext")
+
+    @Slot(float, float)
+    def mergeBoundaryAtSec(self, click_sec: float, tolerance_sec: float = 0.15) -> None:
+        """右クリック位置付近に既存境界線がある場合のみ隣接区間を結合し、なければ無視する。"""
+        if not self._result or len(self._result.segments) < 2:
+            return
+        tol = max(0.05, float(tolerance_sec))
+        best_idx = -1
+        best_dist = tol + 1.0
+        for idx in range(len(self._result.segments) - 1):
+            dist = abs(float(self._result.segments[idx].end_sec) - float(click_sec))
+            if dist <= tol and dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+        if best_idx < 0:
+            return
+        self._merge_segment_with_next(best_idx, source="mergeAtHoverRightClick")
 
     @Slot()
     def jumpToNextSuspect(self) -> None:

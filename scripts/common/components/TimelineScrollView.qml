@@ -5,10 +5,17 @@ import QtQuick.Controls
 ScrollView {
     id: root
 
+    property real _pendingAnchorRatio: -1.0
+    property real _pendingAnchorViewportX: 0.0
     property bool autoFollow: false
     property real durationSec: 0.0
     property real edgeMarginPx: 14.0
     property real playheadSec: 0.0
+
+    function setPendingZoomAnchor(ratio, viewportX) {
+        root._pendingAnchorRatio = ratio;
+        root._pendingAnchorViewportX = viewportX;
+    }
 
     function syncContentWidth() {
         const flick = root.contentItem as Flickable;
@@ -24,9 +31,18 @@ ScrollView {
         if (totalW > 0 && Math.abs(flick.contentWidth - totalW) > 0.5) {
             flick.contentWidth = totalW;
             const maxX = Math.max(0, totalW - viewW);
-            if (flick.contentX > maxX) {
+            if (root._pendingAnchorRatio >= 0.0) {
+                const targetX = root._pendingAnchorRatio * totalW - root._pendingAnchorViewportX;
+                flick.contentX = Math.max(0, Math.min(maxX, targetX));
+                root._pendingAnchorRatio = -1.0;
+            } else if (flick.contentX > maxX) {
                 flick.contentX = maxX;
             }
+        } else if (totalW > 0 && root._pendingAnchorRatio >= 0.0) {
+            const maxX = Math.max(0, totalW - viewW);
+            const targetX = root._pendingAnchorRatio * totalW - root._pendingAnchorViewportX;
+            flick.contentX = Math.max(0, Math.min(maxX, targetX));
+            root._pendingAnchorRatio = -1.0;
         }
         return totalW;
     }
