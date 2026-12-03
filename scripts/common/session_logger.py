@@ -113,6 +113,24 @@ class SessionLogger:
             with self.ops_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+    def log_menu_search(
+        self,
+        query: str,
+        hit_count: int,
+        selected_menu_id: str = "",
+    ) -> None:
+        """メニュー検索バーの入力クエリ・ヒット件数・遷移先を JSONL へ記録する。"""
+        with self._lock:
+            record = {
+                "ts": _now_iso(),
+                "event": "menu_search",
+                "query": query,
+                "hit_count": int(hit_count),
+                "selected_menu_id": selected_menu_id,
+            }
+            with self.ops_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
     def log_exec(
         self,
         level: str,

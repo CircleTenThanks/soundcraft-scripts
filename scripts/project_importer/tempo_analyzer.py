@@ -11,6 +11,7 @@ import librosa
 import numpy as np
 from scipy.ndimage import median_filter
 
+from scripts.common.midi_utils import clear_session_tempos
 from scripts.common.soundcraft_client import SoundCraftClient
 
 
@@ -356,6 +357,7 @@ def apply_tempo_markers_to_soundcraft(
         target_bar_num = bars_needed + 1
         shift_sec = max(0.0, bars_needed * bar_sec - first_time_sec)
 
+    clear_session_tempos(client, log_cb=log)
     client.execute("event.tempo_constant", {"bpm": float(first.bpm)})
     client.execute(
         "event.meter",
@@ -504,6 +506,7 @@ def apply_tempo_events_to_soundcraft(
         log(f"SoundCraft を起動しました (port={client.port})")
 
     first = events[0]
+    clear_session_tempos(client, log_cb=log)
     client.execute("event.tempo_constant", {"bpm": float(first.bpm)})
     log(f"基準テンポを {first.bpm:.2f} BPM に設定しました")
 

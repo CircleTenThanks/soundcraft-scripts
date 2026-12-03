@@ -181,20 +181,20 @@
 ## フェーズ 14：メニュー刷新（検索・予定枠）・アイコン統一・共通ロジック統合＆上書き修正
 > 単一統合アプリへの方針転換に伴い、今後の機能拡張や配列の肥大化で迷わない UI 構造と、同種処理の重複による不具合再発を防ぐ共通基盤（`scripts/common/`）を先に確立する。
 
-- [ ] **共通 MIDI／テンポ操作基盤（`scripts/common/midi_utils.py`）の実装と重複処理統合**
+- [x] **共通 MIDI／テンポ操作基盤（`scripts/common/midi_utils.py`）の実装と重複処理統合**
   - `file.export_midi` → Python `mido` 変換（ノート開始/長さと `CC#64` 等コントロールの同時伸縮・クリップ末尾計算）→ `file.import_midi` による **クリップ長（`clip.length`）自動再計算付き変換** を共通ヘルパー化する
   - `track_sync.py` の `scale_tracks_midi_notes`（逐次 `midi.note_edit` による `120→129 BPM` 末尾ノート欠落・`CC#64` 未追従・長時間処理）を共通ヘルパーへ統合し、`midi_quantizer.py` / `piano_transcriber.py` 等と SMF 処理を共有化する
   - セッション実効 BPM・テンポマップ・拍子取得ヘルパーを共通化し、`sync_bridge.py` 内で参照テンポが食い違い `sync_plan.json` が `120 BPM` で解析される不整合を解消する
-- [ ] **テンポ／コード／キー SoundCraft 反映時の「既存削除→上書き」徹底＆レーン名可視化**
+- [x] **テンポ／コード／キー SoundCraft 反映時の「既存削除→上書き」徹底＆レーン名可視化**
   - `tempo_analyzer.py` でテンポ反映前に `session.inspect` + `event.tempo_remove`（または範囲指定 `event.tempo_constant`）で既存テンポイベントを全削除してから新規書き込みを行う共通処理を導入する
   - `chord_analyzer.py` で既存マーカー全削除＋再書き込みを維持しつつ、`view.ruler` により SoundCraft ネイティブの `"chords"`（見出し `Chords`・`ruler=2` 共用）と `"key"`（見出し `Key`・`s.key_signatures` 表示）を有効化する（※`Markers 2..5` 改名不可および `event.add_key_change` の全削除コマンド未実装という SoundCraft 本体制約も UI/ログで明確案内する）
-- [ ] **UI アイコンの絵文字廃止＆統一 SVG アイコンパッケージ導入（`scripts/common/icons/`）**
+- [x] **UI アイコンの絵文字廃止＆統一 SVG アイコンパッケージ導入（`scripts/common/icons/`）**
   - Material Symbols / Lucide 等の統一 SVG アイコン群を `scripts/common/icons/` に配置し、`PlaybackTransportBar.qml`・`Main.qml`・各画面の文字記号／絵文字（`⏮`, `▶`, `⏸`, `⏹`, `▼` 等）をすべてベクターアイコンへ置き換える
-- [ ] **タブ廃止 → カテゴリ別検索可能メニュー（予定ブランク画面・タグ検索・検索語ログ）の実装**
+- [x] **タブ廃止 → カテゴリ別検索可能メニュー（予定ブランク画面・タグ検索・検索語ログ）の実装**
   - `TabBar` を廃止し、要件定義 第 2.2.1 節の **6 カテゴリ構成** の左サイドメニュー（`AppNavigationMenu.qml`）と `PlaceholderView.qml`（未実装予定機能のブランク枠）を実装する
   - 「MIDI テンポ倍率・速度変換」をカテゴリ「3. MIDI 編集・演奏整形」直下の独立メニュー項目（`MidiScaleView.qml` 等）として切り出し、見つけやすさを改善する
   - メニュー名・カテゴリ・タグ配列（過去のプロンプト語彙反映）に対する部分一致リアルタイム検索と、検索クエリ／ヒット件数／選択メニュー ID の `*_ops.jsonl`（`event: "menu_search"`）記録を `session_logger.py` へ組み込む
-- [ ] 自動テスト（`120→129 BPM` および `2.0x` 両方での末尾ノート／`CC#64` 完全保持・クリップ長整合、テンポ上書き、タグ検索・検索語ログ記録）および `./scripts/lint.sh --check` 通過・実機確認を行う
+- [ ] 自動テスト（`120→129 BPM` および `2.0x` 両方での末尾ノート／`CC#64` 完全保持・クリップ長整合、テンポ上書き、タグ検索・検索語ログ記録）および `./scripts/lint.sh --check` 通過・実機確認を行う（自動テスト・`./scripts/lint.sh --check` 通過済み、SoundCraft 実機目視確認待ち）
 
 ---
 

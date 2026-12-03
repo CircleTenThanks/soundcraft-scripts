@@ -48,9 +48,13 @@ Flow {
             ToolTip.delay: 300
             ToolTip.text: "先頭位置へ戻る"
             ToolTip.visible: hovered
+            display: AbstractButton.IconOnly
             enabled: bar.durationSec > 0
+            icon.color: palette.buttonText
+            icon.height: 16
+            icon.source: "../icons/skip_previous.svg"
+            icon.width: 16
             implicitWidth: 34
-            text: "⏮"
             onClicked: bar.seekToStartRequested()
         }
 
@@ -58,9 +62,13 @@ Flow {
             ToolTip.delay: 300
             ToolTip.text: "前の小節へ移動"
             ToolTip.visible: hovered
+            display: AbstractButton.IconOnly
             enabled: bar.durationSec > 0
+            icon.color: palette.buttonText
+            icon.height: 16
+            icon.source: "../icons/fast_rewind.svg"
+            icon.width: 16
             implicitWidth: 34
-            text: "⏪"
             onClicked: bar.stepBarRequested(-1)
         }
 
@@ -68,10 +76,14 @@ Flow {
             ToolTip.delay: 300
             ToolTip.text: bar.playing ? "一時停止 (Space)" : "再生 (Space)"
             ToolTip.visible: hovered
+            display: AbstractButton.IconOnly
             enabled: bar.durationSec > 0
             highlighted: bar.playing
+            icon.color: bar.playing ? palette.highlightedText : palette.buttonText
+            icon.height: 18
+            icon.source: bar.playing ? "../icons/pause.svg" : "../icons/play.svg"
+            icon.width: 18
             implicitWidth: 38
-            text: bar.playing ? "⏸" : "▶"
             onClicked: bar.togglePlaybackRequested()
         }
 
@@ -79,9 +91,13 @@ Flow {
             ToolTip.delay: 300
             ToolTip.text: "停止して先頭へ戻る"
             ToolTip.visible: hovered
+            display: AbstractButton.IconOnly
             enabled: bar.durationSec > 0
+            icon.color: palette.buttonText
+            icon.height: 16
+            icon.source: "../icons/stop.svg"
+            icon.width: 16
             implicitWidth: 34
-            text: "⏹"
             onClicked: bar.stopPlaybackRequested()
         }
 
@@ -89,9 +105,13 @@ Flow {
             ToolTip.delay: 300
             ToolTip.text: "次の小節へ移動"
             ToolTip.visible: hovered
+            display: AbstractButton.IconOnly
             enabled: bar.durationSec > 0
+            icon.color: palette.buttonText
+            icon.height: 16
+            icon.source: "../icons/fast_forward.svg"
+            icon.width: 16
             implicitWidth: 34
-            text: "⏩"
             onClicked: bar.stepBarRequested(1)
         }
     }

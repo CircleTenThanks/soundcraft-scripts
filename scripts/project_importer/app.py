@@ -31,6 +31,302 @@ from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
 from scripts.project_importer.transcribe_bridge import AudioToMidiBridge
 
+MENU_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "import",
+        "category": "1. セッション・素材管理",
+        "title": "素材インポート＆音源設定",
+        "description": (
+            "FLAC/MIDI/動画のマルチ取り込み、トラック名編集、"
+            "音源・プリセット・初期音量設定を行います。"
+        ),
+        "tags": [
+            "素材",
+            "インポート",
+            "取り込み",
+            "読み込み",
+            "FLAC",
+            "WAV",
+            "MIDI",
+            "MP4",
+            "動画",
+            "音源",
+            "VST",
+            "Ivory",
+            "プリセット",
+            "初期音量",
+            "トラック名",
+            "カラー",
+            "色",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "tempo",
+        "category": "2. 音声前処理・採譜",
+        "title": "音声テンポ解析・拍子調整",
+        "description": (
+            "オーディオトラックのビート検出、拍子・1拍目位置・加減速の調整と "
+            "SoundCraft テンポ反映を行います。"
+        ),
+        "tags": [
+            "テンポ",
+            "BPM",
+            "拍子",
+            "1拍目",
+            "小節頭",
+            "アウフタクト",
+            "クリック",
+            "メトロノーム",
+            "漸減",
+            "漸増",
+            "加減速",
+            "拍調整",
+            "波形",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "transcribe",
+        "category": "2. 音声前処理・採譜",
+        "title": "音声 → MIDI 変換",
+        "description": (
+            "PianoTranscription (AMT) を用いてピアノ演奏オーディオを MIDI 採譜し、"
+            "SoundCraft へ取り込みます。"
+        ),
+        "tags": [
+            "採譜",
+            "耳コピ",
+            "書き起こし",
+            "文字起こし",
+            "音声からMIDI",
+            "FLACからMIDI",
+            "PianoTranscription",
+            "AMT",
+            "音源変換",
+            "ピアノ変換",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "audio_stretch",
+        "category": "2. 音声前処理・採譜",
+        "title": "オーディオ伸縮・トランジェント補正",
+        "description": (
+            "AudioSuite や Elastic Audio を用いたオーディオクリップの伸縮・"
+            "タイミング補正ツール（実装予定）。"
+        ),
+        "tags": [
+            "オーディオストレッチ",
+            "タイムストレッチ",
+            "トランジェント",
+            "AudioSuite",
+            "伸縮",
+            "音声同期",
+        ],
+        "planned": True,
+    },
+    {
+        "id": "midi_scale",
+        "category": "3. MIDI 編集・演奏整形",
+        "title": "MIDI テンポ倍率・速度変換",
+        "description": (
+            "2.0x / 0.5x や任意録音 BPM からセッション BPM への速度変換を、"
+            "クリップ長・CC#64 保持で反映します。"
+        ),
+        "tags": [
+            "倍率",
+            "倍速",
+            "2倍",
+            "0.5倍",
+            "半分",
+            "ノート長",
+            "120bpm",
+            "129bpm",
+            "録音テンポ",
+            "速度変換",
+            "スケーリング",
+            "長さ変更",
+            "テンポ変換",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "sync",
+        "category": "3. MIDI 編集・演奏整形",
+        "title": "トラック同期（類似度アライメント）",
+        "description": (
+            "基準トラックと対象トラックを 1 拍ごとの類似度計測で比較し、"
+            "ズレ・欠落区間を検出して同期します。"
+        ),
+        "tags": [
+            "同期",
+            "トラック同期",
+            "ズレ",
+            "ずれ",
+            "欠落",
+            "類似度",
+            "アライメント",
+            "1拍ごと",
+            "位置調整",
+            "オンセット",
+            "ずれ補正",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "split",
+        "category": "3. MIDI 編集・演奏整形",
+        "title": "左右手分離（5本指・音域考慮）",
+        "description": (
+            "単一 MIDI を 5 本指・手のスパン・声部連結を考慮して"
+            "右手 (RH) と左手 (LH) へ分離します。"
+        ),
+        "tags": [
+            "左手",
+            "右手",
+            "左右分離",
+            "両手",
+            "手分け",
+            "5本指",
+            "スパン",
+            "音域",
+            "ピアノロール",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "quantize",
+        "category": "3. MIDI 編集・演奏整形",
+        "title": "MIDI クオンタイズ＆クリーンアップ",
+        "description": (
+            "Cubase 同等クオンタイズ、重複削除、CC#64 併用ノート短縮、"
+            "オクターブ折り畳み＆5音超過削減を行います。"
+        ),
+        "tags": [
+            "クオンタイズ",
+            "Cubase",
+            "重複削除",
+            "重複整理",
+            "サステイン",
+            "CC64",
+            "ペダル",
+            "16分音符",
+            "5音超過",
+            "オクターブ",
+            "クリーンアップ",
+            "スウィング",
+            "人間味",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "velocity_apply",
+        "category": "3. MIDI 編集・演奏整形",
+        "title": "ベロシティ・抑揚単独適用",
+        "description": (
+            "蓄積した抑揚データセットを用い、元の音源に合った既存ピアノ MIDI へ"
+            "強弱表情を後付けします（実装予定）。"
+        ),
+        "tags": ["抑揚", "ベロシティ", "強弱", "ダイナミクス", "表情付け", "後付け"],
+        "planned": True,
+    },
+    {
+        "id": "chord",
+        "category": "4. 楽曲構造解析（コード・調）",
+        "title": "コード検出＆コード・キー編集",
+        "description": (
+            "オンコード・転調対応のコード検出、付点分割・Chord Editor/Assistant 編集、"
+            "SoundCraft マーカー反映を行います。"
+        ),
+        "tags": [
+            "コード",
+            "和音",
+            "オンコード",
+            "分数コード",
+            "転調",
+            "キー",
+            "調",
+            "マーカー",
+            "Chords",
+            "Key",
+            "付点",
+            "分割",
+            "結合",
+            "先読み",
+            "鍵盤",
+            "Chord Assistant",
+            "Editor",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "melody_bass",
+        "category": "4. 楽曲構造解析（コード・調）",
+        "title": "主旋律・ベース骨格抽出＆検証",
+        "description": (
+            "アレンジ自動生成の前提となる主旋律・ベースラインの抽出・確認を行います（実装予定）。"
+        ),
+        "tags": ["メロディ", "主旋律", "ベース", "骨格", "ボーカル", "抽出"],
+        "planned": True,
+    },
+    {
+        "id": "dataset",
+        "category": "5. アレンジ学習・自動生成",
+        "title": "パターン＆抑揚データセット収録・管理",
+        "description": (
+            "過去アレンジからピアノアレンジパターンとベロシティ抑揚パターンを"
+            "抽出・蓄積・管理します。"
+        ),
+        "tags": [
+            "データセット",
+            "パターン",
+            "収録",
+            "学習",
+            "蓄積",
+            "ループ",
+            "アルペジオ",
+            "装飾音",
+            "オフセット",
+            "試聴",
+            "品質選別",
+        ],
+        "planned": False,
+    },
+    {
+        "id": "arrange_gen",
+        "category": "5. アレンジ学習・自動生成",
+        "title": "ピアノアレンジ自動生成",
+        "description": (
+            "主旋律・ベース・コード進行・原曲ダイナミクスと蓄積データセットから"
+            "ピアノ伴奏を自動生成します（実装予定）。"
+        ),
+        "tags": ["自動生成", "アレンジ", "ピアノ編曲", "伴奏生成", "DP", "生成", "候補差し替え"],
+        "planned": True,
+    },
+    {
+        "id": "musicxml_export",
+        "category": "5. アレンジ学習・自動生成",
+        "title": "MusicXML / 楽譜エクスポート",
+        "description": (
+            "確定テンポ・調・左右手 MIDI をもとに楽譜・MusicXML 形式で書き出します（実装予定）。"
+        ),
+        "tags": ["楽譜", "譜面", "MusicXML", "スコア", "書き出し"],
+        "planned": True,
+    },
+    {
+        "id": "log_analytics",
+        "category": "6. システム・運用分析",
+        "title": "操作ログ・検索ワード統計ビューア",
+        "description": (
+            "logs/ に蓄積された UI 操作頻度・メニュー検索ワード・エラー傾向を"
+            "集計可視化します（実装予定）。"
+        ),
+        "tags": ["ログ", "統計", "検索ワード", "使用頻度", "エラー解析", "分析"],
+        "planned": True,
+    },
+]
+
 
 def _empty_media_item() -> dict[str, Any]:
     return {
@@ -137,6 +433,16 @@ class ProjectImporterBridge(QObject):
         level = "ERROR" if ("エラー" in message or "失敗" in message) else "INFO"
         self._session_logger.log_exec(level, message)
         self._logAppended.emit(message)
+
+    @Property(list, constant=True)
+    def menuItems(self) -> list[dict[str, Any]]:
+        """カテゴリ分けされた検索可能メニュー定義一覧を返す。"""
+        return MENU_CATALOG
+
+    @Slot(str, int, str)
+    def logMenuSearch(self, query: str, hit_count: int, selected_menu_id: str = "") -> None:
+        """メニュー検索バーの入力ワード・ヒット件数・遷移先をログへ記録する。"""
+        self._session_logger.log_menu_search(query, hit_count, selected_menu_id)
 
     @Slot(str, str)
     @Slot(str, str, str)

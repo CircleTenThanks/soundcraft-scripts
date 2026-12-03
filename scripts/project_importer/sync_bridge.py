@@ -7,6 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
+from scripts.common.midi_utils import get_session_effective_bpm, get_session_meter
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.track_sync import (
@@ -293,12 +294,7 @@ class TrackSyncBridge(QObject):
                 if mode_idx == 3:
                     client.ensure_connected()
                     session = client.session_inspect("summary")
-                    tempo_list = session.get("tempo", [])
-                    if tempo_list:
-                        sorted_tempos = sorted(tempo_list, key=lambda x: int(x.get("at", 0)))
-                        session_bpm = float(sorted_tempos[-1].get("bpm", 120.0))
-                    else:
-                        session_bpm = 120.0
+                    session_bpm = get_session_effective_bpm(session)
                     if recorded_bpm <= 0:
                         raise ValueError("録音時 BPM は 0 より大きい値を指定してください。")
                     factor = session_bpm / recorded_bpm
@@ -309,13 +305,15 @@ class TrackSyncBridge(QObject):
                     if abs(factor - 1.0) < 1e-4:
                         self._log_cb(
                             "セッション BPM と録音時 BPM が同じ（倍率 1.0000x）のため"
-                            "変換をスキップしました。先に「音声テンポ解析」タブで"
+                            "変換をスキップしました。先に「音声テンポ解析」画面で"
                             "セッションのテンポを反映してください。"
                         )
                         return
                 else:
                     factor = {1: 2.0, 2: 0.5}[mode_idx]
                 scale_tracks_midi_notes(client, target_ids, factor=factor, log_cb=self._log_cb)
+                tracks = client.session_inspect("summary").get("tracks", [])
+                self._tracksLoaded.emit(tracks)
             except (ValueError, SoundCraftError, OSError) as exc:
                 self._log_cb(f"ノートスケーリングエラー: {exc}")
             finally:
@@ -360,10 +358,8 @@ class TrackSyncBridge(QObject):
                     client, ref_id, target_ids, log_cb=self._log_cb
                 )
                 sr = int(session.get("sample_rate", 48000))
-                tempos = session.get("tempo", [])
-                bpm = float(tempos[0]["bpm"]) if tempos else 120.0
-                meters = session.get("meter", [])
-                bpb = int(meters[0].get("numerator", 4)) if meters else 4
+                bpm = get_session_effective_bpm(session)
+                bpb, _ = get_session_meter(session)
 
                 plan = analyze_track_sync(
                     ref_path,

@@ -11,6 +11,7 @@ from typing import Any
 
 import mido
 
+from scripts.common.midi_utils import import_midi_file_to_soundcraft
 from scripts.common.soundcraft_client import SoundCraftClient
 from scripts.project_importer.chord_analyzer import parse_chord_full
 from scripts.project_importer.logic import assign_unique_track_colors
@@ -587,19 +588,19 @@ def apply_quantized_midi_to_soundcraft(
     out_mid = WORK_DIR / f"quantized_{src_data.track_id}.mid"
     write_midi_data_to_file(src_data, notes, cc_events, out_mid)
 
-    res = client.execute("file.import_midi", {"path": str(out_mid), "at": 0})
-    created = [int(t) for t in res.get("tracks", [])] if isinstance(res, dict) else []
-    if not created:
-        raise RuntimeError("file.import_midi でトラックが作成されませんでした。")
-    new_tid = created[0]
-
     target_name = (new_track_name or "").strip() or f"{src_data.track_name} (Quantized)"
-    client.execute("track.rename", {"track": new_tid, "name": target_name})
-    assign_unique_track_colors(client, [new_tid], log_cb=log)
-
-    if mute_source:
-        client.execute("mix.mute", {"tracks": [src_data.track_id], "value": True})
-        log(f"元トラック (id:{src_data.track_id}) をミュートしました。")
+    created = import_midi_file_to_soundcraft(
+        client,
+        out_mid,
+        target_name=target_name,
+        at=0,
+        tempo_map=False,
+        mute_source_track_id=src_data.track_id if mute_source else None,
+        copy_instrument_from_track_id=src_data.track_id,
+        assign_colors_cb=assign_unique_track_colors,
+        log_cb=log,
+    )
+    new_tid = created[0]
 
     log(
         f"クオンタイズ・整理済み MIDI をトラック「{target_name}」(id:{new_tid}) "

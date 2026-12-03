@@ -13,7 +13,12 @@ import librosa
 import numpy as np
 import soundfile as sf
 
+from scripts.common.midi_utils import (
+    parse_tempo_events_from_session,
+    scale_midi_tracks_via_smf,
+)
 from scripts.common.soundcraft_client import SoundCraftClient
+from scripts.project_importer.logic import assign_unique_track_colors
 
 WORK_DIR = Path(__file__).resolve().parents[2] / "work"
 
@@ -66,75 +71,19 @@ def scale_tracks_midi_notes(
     track_ids: list[int],
     factor: float = 2.0,
     *,
+    mute_source: bool = True,
     log_cb: Callable[[str], None] | None = None,
-) -> int:
-    """指定された複数トラック内の全 MIDI クリップのノート開始位置・長さを factor 倍にする。"""
-
-    def log(msg: str) -> None:
-        if log_cb is not None:
-            log_cb(msg)
-
-    if factor <= 0:
-        raise ValueError("倍率は 0 より大きい値を指定してください。")
-    if not track_ids:
-        raise ValueError("調整対象トラックが選択されていません。")
-
-    if client.ensure_connected():
-        log(f"SoundCraft を起動しました (port={client.port})")
-
-    # 進捗割合 (%) を算出するため、事前に対象クリップ・ノートを収集する
-    clip_tasks: list[tuple[int, int, list[tuple[int, dict[str, Any]]]]] = []
-    total_notes = 0
-    for track_id in track_ids:
-        tr = client.track_inspect(track_id)
-        if tr.get("kind") not in {"instrument", "midi"}:
-            log(f"スキップ: トラック {track_id} は MIDI トラックではありません。")
-            continue
-        for clip in tr.get("clips", []):
-            clip_id = int(clip["id"])
-            notes_res = client.execute("midi.notes", {"clip": clip_id})
-            notes = notes_res if isinstance(notes_res, list) else notes_res.get("notes", [])
-            indexed_notes = list(enumerate(notes))
-            if factor >= 1.0:
-                indexed_notes.reverse()
-            clip_tasks.append((track_id, clip_id, indexed_notes))
-            total_notes += len(indexed_notes)
-
-    if total_notes == 0:
-        log("変換対象の MIDI ノートが見つかりませんでした。")
-        return 0
-
-    processed = 0
-    last_reported_pct = -1
-    edited_by_track: dict[int, int] = {}
-
-    for track_id, clip_id, indexed_notes in clip_tasks:
-        for idx, note in indexed_notes:
-            start_val = int(note.get("start", note.get("start_ticks", 0)))
-            length_val = int(note.get("length", note.get("length_ticks", 1)))
-            new_start = round(start_val * factor)
-            new_len = max(1, round(length_val * factor))
-            if new_start != start_val or new_len != length_val:
-                client.execute(
-                    "midi.note_edit",
-                    {
-                        "clip": clip_id,
-                        "index": idx,
-                        "start_ticks": new_start,
-                        "length_ticks": new_len,
-                    },
-                )
-            processed += 1
-            edited_by_track[track_id] = edited_by_track.get(track_id, 0) + 1
-            pct = (processed * 100) // total_notes
-            if pct >= last_reported_pct + 10 or processed == total_notes:
-                last_reported_pct = pct
-                log(f"ノート倍率補正 進捗: {pct}% ({processed}/{total_notes} notes)")
-
-    for track_id, count in edited_by_track.items():
-        log(f"トラック {track_id} の MIDI ノート {count} 個を {factor:.6g} 倍に変換しました。")
-
-    return processed
+) -> list[int]:
+    """指定複数トラックを SMF 経由で factor 倍変換し、クリップ長と CC#64 を保持して反映する。"""
+    return scale_midi_tracks_via_smf(
+        client,
+        track_ids,
+        factor=factor,
+        work_dir=WORK_DIR,
+        assign_colors_cb=assign_unique_track_colors,
+        mute_source=mute_source,
+        log_cb=log_cb,
+    )
 
 
 BOUNCE_TIMEOUT_SEC = 180.0
@@ -279,18 +228,7 @@ def _mix_wav_files(
 
 def _parse_tempo_events(session: dict[str, Any]) -> list[tuple[int, float]]:
     """セッションのテンポマップを (sample_pos, bpm) の昇順リストとして返す。"""
-    raw = session.get("tempo", [])
-    events: list[tuple[int, float]] = []
-    for item in raw:
-        at = int(item.get("at", 0))
-        bpm = max(10.0, float(item.get("bpm", 120.0)))
-        events.append((at, bpm))
-    if not events:
-        return [(0, 120.0)]
-    events.sort(key=lambda x: x[0])
-    if events[0][0] > 0:
-        events.insert(0, (0, events[0][1]))
-    return events
+    return parse_tempo_events_from_session(session)
 
 
 def _sample_to_beats(sample: int, tempo_events: list[tuple[int, float]], sample_rate: int) -> float:

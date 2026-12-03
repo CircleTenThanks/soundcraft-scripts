@@ -1559,16 +1559,14 @@ def apply_chords_to_soundcraft_markers(
     sample_rate = int(session.get("sample_rate", 48000))
 
     if clear_existing:
-        existing = [
-            m
-            for m in session.get("markers", [])
-            if isinstance(m, dict) and int(m.get("ruler", 1)) in {int(ruler), int(key_ruler)}
-        ]
-        removed_ids = {int(m["id"]) for m in existing if m.get("id") is not None}
-        for mid in removed_ids:
-            client.execute("markers.delete", {"id": mid})
-        if existing:
-            log(f"既存の Markers {ruler}/{key_ruler} マーカー {len(existing)} 件を削除しました。")
+        from scripts.common.midi_utils import clear_session_markers
+
+        removed_ids = clear_session_markers(
+            client,
+            rulers={int(ruler), int(key_ruler)},
+            session=session,
+            log_cb=log,
+        )
     else:
         removed_ids = set()
 
@@ -1645,15 +1643,16 @@ def apply_chords_to_soundcraft_markers(
         added += 1
 
     log(f"Markers {ruler} へ {added} 件のコードマーカー (RGB{list(chord_color)}) を配置しました。")
-    if int(ruler) in {2, 3, 4, 5}:
-        with contextlib.suppress(Exception):
-            client.execute(f"view.ruler_markers{int(ruler)}", {"visible": True})
+    with contextlib.suppress(Exception):
+        client.execute("view.ruler", {"ruler": "chords", "visible": True})
+    with contextlib.suppress(Exception):
+        client.execute("view.ruler", {"ruler": "key", "visible": True})
     if int(key_ruler) in {2, 3, 4, 5}:
         with contextlib.suppress(Exception):
             client.execute(f"view.ruler_markers{int(key_ruler)}", {"visible": True})
     with contextlib.suppress(Exception):
         client.execute("view.marker_ruler_lane_color", {"value": True})
-    log(f"Markers {ruler} / {key_ruler} ルーラーを表示・色分け設定にしました。")
+    log(f"Chords / Key ルーラーおよび Markers {key_ruler} を表示・色分け設定にしました。")
     return added
 
 
