@@ -11,7 +11,9 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 from scripts.common.qml_host import run_qml_app
 from scripts.common.session_logger import SessionLogger
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.common.state_store import clear_ui_state, get_ui_section, update_ui_section
 from scripts.project_importer.chord_bridge import ChordAnalysisBridge
+from scripts.project_importer.dataset_bridge import DatasetBridge
 from scripts.project_importer.logic import (
     InstrumentPlugin,
     MediaImportSpec,
@@ -27,6 +29,7 @@ from scripts.project_importer.quantize_bridge import MidiQuantizeBridge
 from scripts.project_importer.split_bridge import HandSplitBridge
 from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
+from scripts.project_importer.transcribe_bridge import AudioToMidiBridge
 
 
 def _empty_media_item() -> dict[str, Any]:
@@ -60,26 +63,75 @@ class ProjectImporterBridge(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._port = 7801
+        saved = get_ui_section("importer")
+        self._port = int(saved.get("port", 7801))
         self._media_items: list[dict[str, Any]] = [_empty_media_item()]
 
         self._instrument_options: list[InstrumentPlugin | None] = [None]
         self._instrument_labels: list[str] = ["既定 (変更しない)"]
         self._selected_instrument_index = 0
+        self._saved_instrument_label = str(saved.get("instrument_label", ""))
         self._session_track_ids: list[int] = []
         self._session_track_labels: list[str] = ["(インストゥルメンタルトラックなし)"]
         self._selected_save_track_index = 0
         self._preset_save_name = ""
-        self._audio_volume_db = -20.0
-        self._midi_volume_db = 0.0
+        self._audio_volume_db = float(saved.get("audio_volume_db", -20.0))
+        self._midi_volume_db = float(saved.get("midi_volume_db", 0.0))
 
         self._busy = False
         self._log_text = ""
         self._session_logger = SessionLogger()
 
+        self._restore_media_items(saved.get("media_items", []))
+
         self._logAppended.connect(self._on_log_appended)
         self._taskFinished.connect(self._on_task_finished)
         self._instrumentsLoaded.connect(self._on_instruments_loaded)
+
+    def _restore_media_items(self, raw_items: Any) -> None:
+        if not isinstance(raw_items, list) or not raw_items:
+            return
+        restored: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            path_str = str(entry.get("path", "")).strip()
+            if not path_str:
+                continue
+            item = self._build_media_item(path_str)
+            saved_names = entry.get("track_names", [])
+            if isinstance(saved_names, list):
+                for ti, t_info in enumerate(item.get("trackItems", [])):
+                    if ti < len(saved_names) and str(saved_names[ti]).strip():
+                        t_info["editedName"] = str(saved_names[ti]).strip()
+            restored.append(item)
+        if restored:
+            self._media_items = restored
+
+    def _save_importer_state(self) -> None:
+        inst_lbl = (
+            self._instrument_labels[self._selected_instrument_index]
+            if 0 <= self._selected_instrument_index < len(self._instrument_labels)
+            else ""
+        )
+        media_payload = [
+            {
+                "path": str(item.get("path", "")).strip(),
+                "track_names": [str(t.get("editedName", "")) for t in item.get("trackItems", [])],
+            }
+            for item in self._media_items
+            if str(item.get("path", "")).strip()
+        ]
+        update_ui_section(
+            "importer",
+            {
+                "port": int(self._port),
+                "audio_volume_db": float(self._audio_volume_db),
+                "midi_volume_db": float(self._midi_volume_db),
+                "instrument_label": inst_lbl,
+                "media_items": media_payload,
+            },
+        )
 
     def _append_log(self, message: str) -> None:
         level = "ERROR" if ("エラー" in message or "失敗" in message) else "INFO"
@@ -113,7 +165,10 @@ class ProjectImporterBridge(QObject):
             "既定 (変更しない)",
             *[p.display_label for p in plugins],
         ]
-        self._selected_instrument_index = 0
+        restored_idx = 0
+        if self._saved_instrument_label and self._saved_instrument_label in self._instrument_labels:
+            restored_idx = self._instrument_labels.index(self._saved_instrument_label)
+        self._selected_instrument_index = restored_idx
         self.instrumentListChanged.emit()
         self.selectedInstrumentIndexChanged.emit()
 
@@ -138,6 +193,7 @@ class ProjectImporterBridge(QObject):
         if self._port != value:
             self._port = value
             self.portChanged.emit()
+            self._save_importer_state()
 
     @Property("QVariantList", notify=mediaItemsChanged)
     def mediaItems(self) -> list[dict[str, Any]]:
@@ -163,7 +219,9 @@ class ProjectImporterBridge(QObject):
     def selectedInstrumentIndex(self, value: int) -> None:
         if 0 <= value < len(self._instrument_options) and self._selected_instrument_index != value:
             self._selected_instrument_index = value
+            self._saved_instrument_label = self._instrument_labels[value]
             self.selectedInstrumentIndexChanged.emit()
+            self._save_importer_state()
 
     @Property("QStringList", notify=sessionTracksChanged)
     def sessionTrackLabels(self) -> list[str]:
@@ -258,6 +316,7 @@ class ProjectImporterBridge(QObject):
         self._session_logger.log_ui_action("素材インポート", "addMediaRow")
         self._media_items.append(_empty_media_item())
         self.mediaItemsChanged.emit()
+        self._save_importer_state()
 
     @Slot(int)
     def removeMediaRow(self, index: int) -> None:
@@ -271,6 +330,7 @@ class ProjectImporterBridge(QObject):
             self._media_items.pop(index)
         self.mediaItemsChanged.emit()
         self.flacPathChanged.emit()
+        self._save_importer_state()
 
     @Slot(int, str)
     def setMediaPath(self, index: int, new_path: str) -> None:
@@ -280,6 +340,7 @@ class ProjectImporterBridge(QObject):
         self._media_items[index] = self._build_media_item(new_path)
         self.mediaItemsChanged.emit()
         self.flacPathChanged.emit()
+        self._save_importer_state()
 
     @Slot(int, int, str)
     def setMediaTrackName(self, item_index: int, track_index: int, new_name: str) -> None:
@@ -289,6 +350,7 @@ class ProjectImporterBridge(QObject):
         track_items = self._media_items[item_index].get("trackItems", [])
         if 0 <= track_index < len(track_items):
             track_items[track_index]["editedName"] = new_name
+            self._save_importer_state()
 
     @Slot()
     def refreshInstruments(self) -> None:
@@ -419,6 +481,7 @@ class ProjectImporterBridge(QObject):
         if abs(self._audio_volume_db - val) > 1e-6:
             self._audio_volume_db = val
             self.volumeChanged.emit()
+            self._save_importer_state()
 
     @Property(float, notify=volumeChanged)
     def midiVolumeDb(self) -> float:
@@ -431,6 +494,24 @@ class ProjectImporterBridge(QObject):
         if abs(self._midi_volume_db - val) > 1e-6:
             self._midi_volume_db = val
             self.volumeChanged.emit()
+            self._save_importer_state()
+
+    @Slot()
+    def resetSavedUiState(self) -> None:
+        """保存済みの前回設定を初期状態へリセットする。"""
+        clear_ui_state()
+        self._port = 7801
+        self._media_items = [_empty_media_item()]
+        self._selected_instrument_index = 0
+        self._saved_instrument_label = ""
+        self._audio_volume_db = -20.0
+        self._midi_volume_db = 0.0
+        self.portChanged.emit()
+        self.mediaItemsChanged.emit()
+        self.flacPathChanged.emit()
+        self.selectedInstrumentIndexChanged.emit()
+        self.volumeChanged.emit()
+        self._append_log("保存済みの前回設定を初期化しました。")
 
     @Slot()
     def clearLog(self) -> None:
@@ -543,6 +624,16 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
+    dataset_bridge = DatasetBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
+    )
+    transcribe_bridge = AudioToMidiBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
@@ -554,6 +645,8 @@ def main() -> int:
             "splitBridge": split_bridge,
             "chordBridge": chord_bridge,
             "quantizeBridge": quantize_bridge,
+            "datasetBridge": dataset_bridge,
+            "transcribeBridge": transcribe_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

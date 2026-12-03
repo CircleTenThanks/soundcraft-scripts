@@ -8,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.track_sync import (
     SyncPlan,
     analyze_track_sync,
@@ -46,11 +47,12 @@ class TrackSyncBridge(QObject):
         self._track_labels: list[str] = ["(トラック未取得)"]
         self._ref_track_index = 0
         self._target_track_items: list[dict[str, Any]] = []
-        self._scale_mode_index = 0  # 0: 1.0x, 1: 2.0x, 2: 0.5x, 3: 任意録音BPM補正
-        self._recorded_bpm = 120.0
-        self._search_beats = 16.0
-        self._similarity_threshold = 0.55
-        self._refine_mode_index = 0
+        saved = get_ui_section("sync")
+        self._scale_mode_index = int(saved.get("scale_mode_index", 0))
+        self._recorded_bpm = float(saved.get("recorded_bpm", 120.0))
+        self._search_beats = float(saved.get("search_beats", 16.0))
+        self._similarity_threshold = float(saved.get("similarity_threshold", 0.55))
+        self._refine_mode_index = int(saved.get("refine_mode_index", 0))
         self._refine_modes = [
             "audio_onset",
             "grid_quarter",
@@ -149,11 +151,24 @@ class TrackSyncBridge(QObject):
     def scaleModeIndex(self) -> int:
         return self._scale_mode_index
 
+    def _save_state(self) -> None:
+        update_ui_section(
+            "sync",
+            {
+                "scale_mode_index": self._scale_mode_index,
+                "recorded_bpm": self._recorded_bpm,
+                "search_beats": self._search_beats,
+                "similarity_threshold": self._similarity_threshold,
+                "refine_mode_index": self._refine_mode_index,
+            },
+        )
+
     @scaleModeIndex.setter
     def scaleModeIndex(self, value: int) -> None:
         if value in {0, 1, 2, 3} and self._scale_mode_index != value:
             self._scale_mode_index = value
             self.paramsChanged.emit()
+            self._save_state()
 
     @Property(float, notify=paramsChanged)
     def recordedBpm(self) -> float:
@@ -165,6 +180,7 @@ class TrackSyncBridge(QObject):
         if abs(self._recorded_bpm - val) > 1e-6:
             self._recorded_bpm = val
             self.paramsChanged.emit()
+            self._save_state()
 
     @Property(float, notify=paramsChanged)
     def searchBeats(self) -> float:
@@ -176,6 +192,7 @@ class TrackSyncBridge(QObject):
         if self._search_beats != val:
             self._search_beats = val
             self.paramsChanged.emit()
+            self._save_state()
 
     @Property(float, notify=paramsChanged)
     def similarityThreshold(self) -> float:
@@ -187,6 +204,7 @@ class TrackSyncBridge(QObject):
         if self._similarity_threshold != val:
             self._similarity_threshold = val
             self.paramsChanged.emit()
+            self._save_state()
 
     @Property(str, notify=reportChanged)
     def reportText(self) -> str:
@@ -276,7 +294,11 @@ class TrackSyncBridge(QObject):
                     client.ensure_connected()
                     session = client.session_inspect("summary")
                     tempo_list = session.get("tempo", [])
-                    session_bpm = float(tempo_list[0].get("bpm", 120.0)) if tempo_list else 120.0
+                    if tempo_list:
+                        sorted_tempos = sorted(tempo_list, key=lambda x: int(x.get("at", 0)))
+                        session_bpm = float(sorted_tempos[-1].get("bpm", 120.0))
+                    else:
+                        session_bpm = 120.0
                     if recorded_bpm <= 0:
                         raise ValueError("録音時 BPM は 0 より大きい値を指定してください。")
                     factor = session_bpm / recorded_bpm
@@ -284,6 +306,13 @@ class TrackSyncBridge(QObject):
                         f"任意録音テンポ補正: 録音時 {recorded_bpm:.2f} BPM → "
                         f"セッション {session_bpm:.2f} BPM (倍率 {factor:.6f}x)"
                     )
+                    if abs(factor - 1.0) < 1e-4:
+                        self._log_cb(
+                            "セッション BPM と録音時 BPM が同じ（倍率 1.0000x）のため"
+                            "変換をスキップしました。先に「音声テンポ解析」タブで"
+                            "セッションのテンポを反映してください。"
+                        )
+                        return
                 else:
                     factor = {1: 2.0, 2: 0.5}[mode_idx]
                 scale_tracks_midi_notes(client, target_ids, factor=factor, log_cb=self._log_cb)

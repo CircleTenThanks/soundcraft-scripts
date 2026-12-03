@@ -9,10 +9,12 @@ ApplicationWindow {
 
     required property var bridge
     required property var chordBridge
+    required property var datasetBridge
     required property var quantizeBridge
     required property var splitBridge
     required property var syncBridge
     required property var tempoBridge
+    required property var transcribeBridge
 
     height: 820
     minimumHeight: 680
@@ -31,7 +33,7 @@ ApplicationWindow {
 
             Layout.fillWidth: true
             onCurrentIndexChanged: {
-                const tabNames = ["素材インポート", "音声テンポ解析", "トラック同期", "左右手分離", "コード検出", "MIDI クオンタイズ"];
+                const tabNames = ["素材インポート", "音声テンポ解析", "トラック同期", "左右手分離", "コード検出", "MIDI クオンタイズ", "音声→MIDI変換", "パターン収録"];
                 window.bridge.logUiAction("Main", "tab_change", tabNames[tabBar.currentIndex] || String(tabBar.currentIndex));
                 if (tabBar.currentIndex === 1) {
                     window.tempoBridge.refreshTracks();
@@ -43,6 +45,10 @@ ApplicationWindow {
                     window.chordBridge.refreshTracks();
                 } else if (tabBar.currentIndex === 5) {
                     window.quantizeBridge.refreshTracks();
+                } else if (tabBar.currentIndex === 6) {
+                    window.transcribeBridge.refreshTracks();
+                } else if (tabBar.currentIndex === 7) {
+                    window.datasetBridge.refreshSessionAndStats();
                 }
             }
 
@@ -68,6 +74,14 @@ ApplicationWindow {
 
             TabButton {
                 text: "MIDI クオンタイズ"
+            }
+
+            TabButton {
+                text: "音声→MIDI変換"
+            }
+
+            TabButton {
+                text: "パターン収録"
             }
         }
 
@@ -104,6 +118,12 @@ ApplicationWindow {
 
                         Item {
                             Layout.fillWidth: true
+                        }
+
+                        Button {
+                            enabled: !window.bridge.busy
+                            text: "前回設定を初期化"
+                            onClicked: window.bridge.resetSavedUiState()
                         }
 
                         Button {
@@ -434,6 +454,14 @@ ApplicationWindow {
 
             MidiQuantizeView {
                 quantizeBridge: window.quantizeBridge
+            }
+
+            AudioToMidiView {
+                transcribeBridge: window.transcribeBridge
+            }
+
+            DatasetManagerView {
+                datasetBridge: window.datasetBridge
             }
         }
 

@@ -9,6 +9,7 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.hand_splitter import (
     HandSplitPlan,
     apply_hand_split_to_soundcraft,
@@ -50,12 +51,13 @@ class HandSplitBridge(QObject):
         self._track_labels: list[str] = ["(MIDIトラック未取得)"]
         self._selected_track_index = 0
 
-        self._split_pitch = 60
-        self._max_span = 14
-        self._max_fingers = 5
+        saved = get_ui_section("split")
+        self._split_pitch = int(saved.get("split_pitch", 60))
+        self._max_span = int(saved.get("max_span", 14))
+        self._max_fingers = int(saved.get("max_fingers", 5))
         self._rh_track_name = "Right Hand"
         self._lh_track_name = "Left Hand"
-        self._mute_source = True
+        self._mute_source = bool(saved.get("mute_source", True))
         self._zoom = 1.0
         self._playhead_sec = 0.0
 
@@ -99,6 +101,17 @@ class HandSplitBridge(QObject):
         """基準スプリット境界 MIDI ノート番号。"""
         return self._split_pitch
 
+    def _save_state(self) -> None:
+        update_ui_section(
+            "split",
+            {
+                "split_pitch": self._split_pitch,
+                "max_span": self._max_span,
+                "max_fingers": self._max_fingers,
+                "mute_source": self._mute_source,
+            },
+        )
+
     @splitPitch.setter
     def splitPitch(self, value: int) -> None:
         val = max(21, min(108, int(value)))
@@ -106,6 +119,7 @@ class HandSplitBridge(QObject):
             self._split_pitch = val
             self.paramsChanged.emit()
             self._recompute_local()
+            self._save_state()
 
     @Property(str, notify=paramsChanged)
     def splitPitchLabel(self) -> str:

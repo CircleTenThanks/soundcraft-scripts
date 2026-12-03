@@ -9,6 +9,7 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.audio_preview import (
     AudioClickPreviewPlayer,
     ChordPreviewPlayer,
@@ -99,13 +100,14 @@ class ChordAnalysisBridge(QObject):
         self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
         self._selected_audio_track_index = 0
 
+        saved = get_ui_section("chord")
         self._result: ChordAnalysisResult | None = None
         self._selected_segment_index = -1
         self._assistant_tab_index = 0  # 0: Detected, 1: Editor, 2: Chord Assistant
-        self._auto_predict_ahead = True
+        self._auto_predict_ahead = bool(saved.get("auto_predict_ahead", True))
 
         self._split_mode = False
-        self._split_snap_div = 2  # 1: 1拍, 2: 1/2拍(付点用), 3: 1/3拍(3連), 4: 1/4拍
+        self._split_snap_div = int(saved.get("split_snap_div", 2))
 
         self._editor_root_index = 0
         self._editor_type_index = 0
@@ -116,12 +118,12 @@ class ChordAnalysisBridge(QObject):
 
         self._playhead_sec = 0.0
         self._playing = False
-        self._music_volume = 0.8
+        self._music_volume = float(saved.get("music_volume", 0.8))
         self._music_muted = False
-        self._click_volume = 0.0
-        self._click_muted = True
-        self._play_with_chords = True
-        self._chord_overlay_volume = 0.75
+        self._click_volume = float(saved.get("click_volume", 0.0))
+        self._click_muted = bool(saved.get("click_muted", True))
+        self._play_with_chords = bool(saved.get("play_with_chords", True))
+        self._chord_overlay_volume = float(saved.get("chord_overlay_volume", 0.75))
         self._busy = False
 
         self._audio_player = AudioClickPreviewPlayer(self)
@@ -136,6 +138,22 @@ class ChordAnalysisBridge(QObject):
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._taskFinished.connect(self._on_task_finished)
+        self.splitModeChanged.connect(self._save_state)
+        self.playbackChanged.connect(self._save_state)
+
+    def _save_state(self) -> None:
+        update_ui_section(
+            "chord",
+            {
+                "auto_predict_ahead": self._auto_predict_ahead,
+                "split_snap_div": self._split_snap_div,
+                "music_volume": self._music_volume,
+                "click_volume": self._click_volume,
+                "click_muted": self._click_muted,
+                "play_with_chords": self._play_with_chords,
+                "chord_overlay_volume": self._chord_overlay_volume,
+            },
+        )
 
     @Slot()
     def _on_task_finished(self) -> None:

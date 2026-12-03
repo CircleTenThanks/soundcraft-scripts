@@ -143,7 +143,13 @@ ColumnLayout {
                 Button {
                     enabled: !root.syncBridge.busy && root.syncBridge.scaleModeIndex > 0
                     text: "選択対象トラックのノートを変換"
-                    onClicked: root.syncBridge.scaleTargetNotes()
+                    onClicked: {
+                        const v = parseFloat(recordedBpmField.text);
+                        if (!isNaN(v) && v >= 20.0 && v <= 400.0) {
+                            root.syncBridge.recordedBpm = v;
+                        }
+                        root.syncBridge.scaleTargetNotes();
+                    }
                 }
             }
 

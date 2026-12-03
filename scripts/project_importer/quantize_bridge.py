@@ -8,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.midi_quantizer import (
     MidiCCEvent,
     MidiTrackData,
@@ -55,22 +56,23 @@ class MidiQuantizeBridge(QObject):
         self._track_labels: list[str] = ["(MIDI トラック未取得)"]
         self._selected_track_index = 0
 
-        self._grid_index = 4  # 1/16
-        self._dotted = False
-        self._tuplet_n = 0
-        self._soft_quantize = False
-        self._strength_pct = 60.0
-        self._swing_pct = 0.0
-        self._catch_range_ticks = 0
-        self._safe_range_ticks = 0
-        self._rough_ticks = 0
-        self._length_quantize = False
+        saved = get_ui_section("quantize")
+        self._grid_index = int(saved.get("grid_index", 4))  # 1/16
+        self._dotted = bool(saved.get("dotted", False))
+        self._tuplet_n = int(saved.get("tuplet_n", 0))
+        self._soft_quantize = bool(saved.get("soft_quantize", False))
+        self._strength_pct = float(saved.get("strength_pct", 60.0))
+        self._swing_pct = float(saved.get("swing_pct", 0.0))
+        self._catch_range_ticks = int(saved.get("catch_range_ticks", 0))
+        self._safe_range_ticks = int(saved.get("safe_range_ticks", 0))
+        self._rough_ticks = int(saved.get("rough_ticks", 0))
+        self._length_quantize = bool(saved.get("length_quantize", False))
 
-        self._enable_quantize = True
-        self._enable_dedup = True
-        self._enable_sustain = True
-        self._enable_octave_5voice = True
-        self._mute_source = True
+        self._enable_quantize = bool(saved.get("enable_quantize", True))
+        self._enable_dedup = bool(saved.get("enable_dedup", True))
+        self._enable_sustain = bool(saved.get("enable_sustain", True))
+        self._enable_octave_5voice = bool(saved.get("enable_octave_5voice", True))
+        self._mute_source = bool(saved.get("mute_source", True))
         self._output_track_name = ""
 
         self._src_data: MidiTrackData | None = None
@@ -84,6 +86,29 @@ class MidiQuantizeBridge(QObject):
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._previewDone.connect(self._on_preview_done)
         self._taskFinished.connect(self._on_task_finished)
+        self.paramsChanged.connect(self._save_state)
+
+    def _save_state(self) -> None:
+        update_ui_section(
+            "quantize",
+            {
+                "grid_index": self._grid_index,
+                "dotted": self._dotted,
+                "tuplet_n": self._tuplet_n,
+                "soft_quantize": self._soft_quantize,
+                "strength_pct": self._strength_pct,
+                "swing_pct": self._swing_pct,
+                "catch_range_ticks": self._catch_range_ticks,
+                "safe_range_ticks": self._safe_range_ticks,
+                "rough_ticks": self._rough_ticks,
+                "length_quantize": self._length_quantize,
+                "enable_quantize": self._enable_quantize,
+                "enable_dedup": self._enable_dedup,
+                "enable_sustain": self._enable_sustain,
+                "enable_octave_5voice": self._enable_octave_5voice,
+                "mute_source": self._mute_source,
+            },
+        )
 
     def _current_params(self) -> QuantizeParams:
         return QuantizeParams(

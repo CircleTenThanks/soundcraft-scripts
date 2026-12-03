@@ -110,19 +110,20 @@ def scale_tracks_midi_notes(
 
     for track_id, clip_id, indexed_notes in clip_tasks:
         for idx, note in indexed_notes:
-            start_val = note.get("start", note.get("start_ticks", 0))
-            length_val = note.get("length", note.get("length_ticks", 1))
-            new_start = round(int(start_val) * factor)
-            new_len = max(1, round(int(length_val) * factor))
-            client.execute(
-                "midi.note_edit",
-                {
-                    "clip": clip_id,
-                    "index": idx,
-                    "start_ticks": new_start,
-                    "length_ticks": new_len,
-                },
-            )
+            start_val = int(note.get("start", note.get("start_ticks", 0)))
+            length_val = int(note.get("length", note.get("length_ticks", 1)))
+            new_start = round(start_val * factor)
+            new_len = max(1, round(length_val * factor))
+            if new_start != start_val or new_len != length_val:
+                client.execute(
+                    "midi.note_edit",
+                    {
+                        "clip": clip_id,
+                        "index": idx,
+                        "start_ticks": new_start,
+                        "length_ticks": new_len,
+                    },
+                )
             processed += 1
             edited_by_track[track_id] = edited_by_track.get(track_id, 0) + 1
             pct = (processed * 100) // total_notes
@@ -1050,12 +1051,14 @@ def refine_sync_by_beat_average(
             blk_clips.append((tid, matched))
 
             c_start = int(matched.get("start", 0))
-            clip_start_beats = _sample_to_beats(c_start, tempo_events, sr)
-            notes_res = client.execute("midi.notes", {"clip": cid})
-            notes = notes_res if isinstance(notes_res, list) else notes_res.get("notes", [])
-            for note in notes:
-                start_ticks = int(note.get("start", note.get("start_ticks", 0)))
-                abs_beats_list.append(clip_start_beats + start_ticks / TICKS_PER_QUARTER)
+            tr_kind = str((tracks_by_id.get(tid) or {}).get("kind", ""))
+            if tr_kind in {"instrument", "midi"}:
+                clip_start_beats = _sample_to_beats(c_start, tempo_events, sr)
+                notes_res = client.execute("midi.notes", {"clip": cid})
+                notes = notes_res if isinstance(notes_res, list) else notes_res.get("notes", [])
+                for note in notes:
+                    start_ticks = int(note.get("start", note.get("start_ticks", 0)))
+                    abs_beats_list.append(clip_start_beats + start_ticks / TICKS_PER_QUARTER)
 
         err_sec = 0.0
         inlier_count = 0

@@ -61,13 +61,13 @@ Control Protocol / MCP の `execute`（または `engine.execute`）から呼び
 | `mix.insert` / `mix.insert_param` | プラグインの挿入 / パラメータ変更 | `{track?, slot?, plugin, params?}` |
 | `automation.write_range` | 指定範囲にオートメーションを書き込む | `{track?, param, start?, end?, value}` |
 | `automation.clear` | 指定範囲のオートメーションを削除 | `{track?, param?, start?, end?}` |
-| `event.tempo_constant` | セッション全体の基準テンポ（一定）を設定 | `{bpm}` |
-| `event.tempo` / `event.tempo_linear` | 指定位置にテンポ変更 / 区間線形加減速を設定 | `{bpm, at}` / `{start, end, start_bpm, end_bpm}` |
+| `event.tempo_constant` | セッション（または指定範囲）の基準テンポ（一定）を設定（範囲指定時は区間内の既存テンポ変化を削除、範囲省略時は開始点のみ更新するため全置換時は `event.tempo_remove` の併用が必要） | `{bpm, start?, end?}` |
+| `event.tempo` / `event.tempo_linear` / `event.tempo_remove` | 指定位置にテンポ変更 / 区間線形加減速を設定 / テンポ変更イベントを削除 | `{bpm, at}` / `{start, end, start_bpm, end_bpm}` / `{at}` |
 | `event.meter` | 指定位置に拍子を設定 | `{numerator, denominator, at?}` |
-| `event.add_key_change` | 指定位置へキーシグネチャ（調）を設定 | `{key, at?}` |
+| `event.add_key_change` | 指定位置へキーシグネチャ（調）を設定（※同一 `at` のみ上書きし他位置は保持される。全削除コマンドは未実装） | `{key, at?}` |
 | `event.quantize` | MIDI クリップを指定グリッド・強さ・スウィングでクオンタイズ | `{grid?: "1/16"\|ticks, strength?, swing?, clips?}` |
-| `markers.add` / `markers.edit` / `markers.delete` | マーカールーラー（`1..5`）へのマーカー追加・色変更・削除 | `{name?, at?, kind?, ruler?}` / `{id, color?}` / `{id}` |
-| `view.ruler_markers2` / `view.marker_ruler_lane_color` | マーカールーラー表示切替・レーン色分け表示切替 | `{visible?: bool}` / `{value?: bool}` |
+| `markers.add` / `markers.edit` / `markers.delete` | マーカールーラー（`1..5`、`ruler=2` は `Chords` レーン共用）へのマーカー追加・色変更・削除 | `{name?, at?, kind?, ruler?}` / `{id, color?}` / `{id}` |
+| `view.ruler` / `view.ruler_markers2` / `view.marker_ruler_lane_color` | ルーラー表示切替（`"chords"` / `"key"` 含む）・`Markers 2` 表示切替・レーン色分け表示切替（※`Markers 2..5` の任意改名コマンドは未実装） | `{ruler, visible?: bool}` / `{visible?: bool}` / `{value?: bool}` |
 
 ---
 
