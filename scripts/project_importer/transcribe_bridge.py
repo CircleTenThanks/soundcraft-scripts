@@ -8,6 +8,7 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
+from scripts.common.midi_utils import CACHE_DIR
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.logic import assign_unique_track_colors
@@ -15,7 +16,7 @@ from scripts.project_importer.piano_transcriber import (
     load_midi_notes_for_hand_split,
     transcribe_piano_audio_to_midi,
 )
-from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track
+from scripts.project_importer.track_sync import _bounce_single_track
 
 
 class AudioToMidiBridge(QObject):
@@ -274,7 +275,7 @@ class AudioToMidiBridge(QObject):
                         src_path = _bounce_single_track(
                             client,
                             tid,
-                            WORK_DIR / f"amt_src_{tid}.wav",
+                            CACHE_DIR / f"amt_src_{tid}.wav",
                             session,
                             log_cb=self._log_cb,
                         )
@@ -299,7 +300,7 @@ class AudioToMidiBridge(QObject):
                     if sample_rate <= 0:
                         beat_times = None
 
-                out_mid = WORK_DIR / f"amt_{base_name}.mid"
+                out_mid = CACHE_DIR / f"amt_{base_name}.mid"
                 saved_mid = transcribe_piano_audio_to_midi(
                     src_path,
                     out_mid,

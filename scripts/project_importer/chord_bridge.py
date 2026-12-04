@@ -9,6 +9,7 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
+from scripts.common.midi_utils import CACHE_DIR, WORK_DIR
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.audio_preview import (
@@ -38,7 +39,7 @@ from scripts.project_importer.chord_analyzer import (
     restore_chords_from_soundcraft,
     sec_to_beat,
 )
-from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track, _parse_tempo_events
+from scripts.project_importer.track_sync import _bounce_single_track, _parse_tempo_events
 
 
 def _candidate_bar_color(score: float) -> str:
@@ -104,9 +105,17 @@ class ChordAnalysisBridge(QObject):
         self._selected_audio_track_index = 0
 
         saved = get_ui_section("chord")
+        self._restoring = True
         self._result: ChordAnalysisResult | None = None
-        self._selected_segment_index = -1
-        self._assistant_tab_index = 0  # 0: Detected, 1: Editor, 2: Chord Assistant
+        self._selected_segment_index = int(saved.get("selected_segment_index", -1))
+        self._restored_audio_track_id: int | None = (
+            int(saved["selected_audio_track_id"])
+            if saved.get("selected_audio_track_id") is not None
+            else None
+        )
+        self._assistant_tab_index = int(saved.get("assistant_tab_index", 0))
+        if self._assistant_tab_index not in {0, 1, 2}:
+            self._assistant_tab_index = 0
         self._auto_predict_ahead = bool(saved.get("auto_predict_ahead", True))
 
         self._split_mode = False
@@ -116,7 +125,7 @@ class ChordAnalysisBridge(QObject):
         self._editor_type_index = 0
         self._editor_tensions: list[str] = []
         self._editor_bass_index = 0
-        self._copied_chord: str = ""
+        self._copied_chord: str = str(saved.get("copied_chord", ""))
         self._undo_stack: list[tuple[list[ChordSegment], int, int]] = []
         self._editor_history: list[dict[str, Any]] = []
         self._editor_history_pos = -1
@@ -124,7 +133,7 @@ class ChordAnalysisBridge(QObject):
         self._playhead_sec = 0.0
         self._playing = False
         self._music_volume = float(saved.get("music_volume", 0.8))
-        self._music_muted = False
+        self._music_muted = bool(saved.get("music_muted", False))
         self._click_volume = float(saved.get("click_volume", 0.0))
         self._click_muted = bool(saved.get("click_muted", True))
         self._play_with_chords = bool(saved.get("play_with_chords", True))
@@ -140,23 +149,69 @@ class ChordAnalysisBridge(QObject):
 
         self._chord_player = ChordPreviewPlayer(self)
 
+        autosave_raw = str(saved.get("autosave_json_path", "")).strip()
+        if autosave_raw and Path(autosave_raw).is_file():
+            try:
+                res = ChordAnalysisResult.load_json(autosave_raw)
+                self._result = res
+                if res.segments:
+                    if not (0 <= self._selected_segment_index < len(res.segments)):
+                        self._selected_segment_index = 0
+                    self._sync_editor_from_chord(res.segments[self._selected_segment_index].chord)
+                else:
+                    self._selected_segment_index = -1
+                if res.audio_path and Path(res.audio_path).is_file():
+                    self._audio_player.load_audio(res.audio_path, res.beat_times)
+                    self._rebuild_chord_overlay()
+            except Exception:
+                self._result = None
+                self._selected_segment_index = -1
+
+        self._restoring = False
+
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._taskFinished.connect(self._on_task_finished)
+        self.analysisChanged.connect(self._save_state)
+        self.segmentsChanged.connect(self._save_state)
+        self.selectionChanged.connect(self._save_state)
+        self.assistantTabChanged.connect(self._save_state)
         self.splitModeChanged.connect(self._save_state)
-        self.playbackChanged.connect(self._save_state)
+        self.selectedAudioTrackChanged.connect(self._save_state)
 
     def _save_state(self) -> None:
+        if getattr(self, "_restoring", False):
+            return
+        autosave_path = ""
+        if self._result is not None:
+            try:
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                target = CACHE_DIR / "chord_autosave.json"
+                self._result.save_json(target)
+                autosave_path = str(target)
+            except Exception:
+                autosave_path = ""
+        sel_tid: int | None = None
+        if 0 <= self._selected_audio_track_index < len(self._audio_tracks):
+            sel_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
+        elif self._restored_audio_track_id is not None:
+            sel_tid = self._restored_audio_track_id
         update_ui_section(
             "chord",
             {
                 "auto_predict_ahead": self._auto_predict_ahead,
                 "split_snap_div": self._split_snap_div,
                 "music_volume": self._music_volume,
+                "music_muted": self._music_muted,
                 "click_volume": self._click_volume,
                 "click_muted": self._click_muted,
                 "play_with_chords": self._play_with_chords,
                 "chord_overlay_volume": self._chord_overlay_volume,
+                "selected_audio_track_id": sel_tid,
+                "selected_segment_index": self._selected_segment_index,
+                "assistant_tab_index": self._assistant_tab_index,
+                "copied_chord": self._copied_chord,
+                "autosave_json_path": autosave_path,
             },
         )
 
@@ -180,6 +235,8 @@ class ChordAnalysisBridge(QObject):
         prev_tid: int | None = None
         if 0 <= self._selected_audio_track_index < len(self._audio_tracks):
             prev_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
+        elif self._restored_audio_track_id is not None:
+            prev_tid = self._restored_audio_track_id
 
         self._audio_tracks = tracks
         if tracks:
@@ -553,6 +610,7 @@ class ChordAnalysisBridge(QObject):
         if abs(self._music_volume - val) > 1e-6:
             self._music_volume = val
             self._audio_player.set_music_volume(val, self._music_muted)
+            self._save_state()
             self.playbackChanged.emit()
 
     @Property(bool, notify=playbackChanged)
@@ -565,6 +623,7 @@ class ChordAnalysisBridge(QObject):
         if self._music_muted != val:
             self._music_muted = val
             self._audio_player.set_music_volume(self._music_volume, val)
+            self._save_state()
             self.playbackChanged.emit()
 
     @Property(float, notify=playbackChanged)
@@ -577,6 +636,7 @@ class ChordAnalysisBridge(QObject):
         if abs(self._click_volume - val) > 1e-6:
             self._click_volume = val
             self._audio_player.set_click_volume(val, self._click_muted)
+            self._save_state()
             self.playbackChanged.emit()
 
     @Property(bool, notify=playbackChanged)
@@ -589,6 +649,7 @@ class ChordAnalysisBridge(QObject):
         if self._click_muted != val:
             self._click_muted = val
             self._audio_player.set_click_volume(self._click_volume, val)
+            self._save_state()
             self.playbackChanged.emit()
 
     @Property(bool, notify=playbackChanged)
@@ -601,6 +662,7 @@ class ChordAnalysisBridge(QObject):
         if self._play_with_chords != val:
             self._play_with_chords = val
             self._audio_player.set_overlay_enabled(val, self._chord_overlay_volume)
+            self._save_state()
             self.playbackChanged.emit()
 
     @Property(float, notify=playbackChanged)
@@ -613,6 +675,7 @@ class ChordAnalysisBridge(QObject):
         if abs(self._chord_overlay_volume - val) > 1e-6:
             self._chord_overlay_volume = val
             self._audio_player.set_overlay_enabled(self._play_with_chords, val)
+            self._save_state()
             self.playbackChanged.emit()
 
     def _rebuild_chord_overlay(self) -> None:
@@ -704,7 +767,7 @@ class ChordAnalysisBridge(QObject):
             resolved = _bounce_single_track(
                 client,
                 tid,
-                WORK_DIR / f"chord_track_{tid}.wav",
+                CACHE_DIR / f"chord_track_{tid}.wav",
                 session,
                 log_cb=self._log_cb,
             )
@@ -1264,13 +1327,14 @@ class ChordAnalysisBridge(QObject):
 
     @Slot()
     def saveChordJson(self) -> None:
-        """確定済みコード進行を work/ 配下へ JSON 保存する。"""
+        """確定済みコード進行を cache/ 配下へ JSON 保存する。"""
         if not self._result:
             self._log_cb("エラー: 先にコード検出を実行してください。")
             return
         self._log_ui("saveChordJson")
         stem = Path(self._result.audio_path).stem if self._result.audio_path else "restored"
-        out_path = WORK_DIR / f"chords_{stem}.json"
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = CACHE_DIR / f"chords_{stem}.json"
         saved = self._result.save_json(out_path)
         self._log_cb(f"確定コード進行を保存しました: {saved}")
 

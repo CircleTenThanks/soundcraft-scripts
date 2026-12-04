@@ -49,6 +49,14 @@ class TrackSyncBridge(QObject):
         self._ref_track_index = 0
         self._target_track_items: list[dict[str, Any]] = []
         saved = get_ui_section("sync")
+        self._restoring = True
+        self._restored_ref_track_id: int | None = (
+            int(saved["ref_track_id"]) if saved.get("ref_track_id") is not None else None
+        )
+        self._restored_checked_ids: set[int] = {
+            int(x) for x in saved.get("checked_track_ids", []) if isinstance(x, (int, float, str))
+        }
+        self._has_restored_checked = "checked_track_ids" in saved
         self._scale_mode_index = int(saved.get("scale_mode_index", 0))
         self._recorded_bpm = float(saved.get("recorded_bpm", 120.0))
         self._search_beats = float(saved.get("search_beats", 16.0))
@@ -61,26 +69,37 @@ class TrackSyncBridge(QObject):
             "grid_16th",
             "none",
         ]
-        self._report_text = (
-            "「トラック一覧を更新」後、基準トラックと"
-            "調整対象トラック(複数可)を選んで解析を実行してください。"
+        self._report_text = str(
+            saved.get(
+                "report_text",
+                "「トラック一覧を更新」後、基準トラックと"
+                "調整対象トラック(複数可)を選んで解析を実行してください。",
+            )
         )
         self._plan: SyncPlan | None = None
         self._busy = False
+        self._restoring = False
 
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._taskFinished.connect(self._on_task_finished)
+        self.selectionChanged.connect(self._save_state)
+        self.reportChanged.connect(self._save_state)
 
     @Slot(list)
     def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
         prev_ref_id: int | None = None
         if 0 <= self._ref_track_index < len(self._tracks):
             prev_ref_id = int(self._tracks[self._ref_track_index]["id"])
-        prev_checked_ids = {
-            int(item["id"]) for item in self._target_track_items if item.get("checked")
-        }
+        elif self._restored_ref_track_id is not None:
+            prev_ref_id = self._restored_ref_track_id
+
         had_previous = len(self._tracks) > 0
+        prev_checked_ids = (
+            {int(item["id"]) for item in self._target_track_items if item.get("checked")}
+            if had_previous
+            else self._restored_checked_ids
+        )
 
         self._tracks = tracks
         if tracks:
@@ -99,7 +118,7 @@ class TrackSyncBridge(QObject):
                     "kind": str(t["kind"]),
                     "checked": (
                         (int(t["id"]) in prev_checked_ids)
-                        if had_previous
+                        if (had_previous or self._has_restored_checked)
                         else (i != audio_idx and str(t.get("kind")) in {"instrument", "midi"})
                     ),
                 }
@@ -153,6 +172,21 @@ class TrackSyncBridge(QObject):
         return self._scale_mode_index
 
     def _save_state(self) -> None:
+        if getattr(self, "_restoring", False):
+            return
+        ref_tid: int | None = None
+        if 0 <= self._ref_track_index < len(self._tracks):
+            ref_tid = int(self._tracks[self._ref_track_index]["id"])
+        elif self._restored_ref_track_id is not None:
+            ref_tid = self._restored_ref_track_id
+
+        if self._target_track_items:
+            checked_ids = [
+                int(item["id"]) for item in self._target_track_items if item.get("checked")
+            ]
+        else:
+            checked_ids = sorted(self._restored_checked_ids)
+
         update_ui_section(
             "sync",
             {
@@ -161,6 +195,9 @@ class TrackSyncBridge(QObject):
                 "search_beats": self._search_beats,
                 "similarity_threshold": self._similarity_threshold,
                 "refine_mode_index": self._refine_mode_index,
+                "ref_track_id": ref_tid,
+                "checked_track_ids": checked_ids,
+                "report_text": self._report_text,
             },
         )
 
@@ -231,6 +268,7 @@ class TrackSyncBridge(QObject):
         """調整対象トラックのチェック状態を更新する。"""
         if 0 <= index < len(self._target_track_items):
             self._target_track_items[index]["checked"] = bool(checked)
+            self._save_state()
             self._log_ui(
                 "setTargetTrackChecked",
                 f"track={self._target_track_items[index].get('name', index)},checked={checked}",

@@ -11,11 +11,11 @@ from typing import Any
 
 import mido
 
-from scripts.common.midi_utils import import_midi_file_to_soundcraft
+from scripts.common.midi_utils import CACHE_DIR, import_midi_file_to_soundcraft
 from scripts.common.soundcraft_client import SoundCraftClient
 from scripts.project_importer.chord_analyzer import parse_chord_full
 from scripts.project_importer.logic import assign_unique_track_colors
-from scripts.project_importer.track_sync import TICKS_PER_QUARTER, WORK_DIR, _parse_tempo_events
+from scripts.project_importer.track_sync import TICKS_PER_QUARTER, _parse_tempo_events
 
 GRID_BASE_TICKS: dict[str, int] = {
     "1/1": TICKS_PER_QUARTER * 4,
@@ -584,8 +584,8 @@ def apply_quantized_midi_to_soundcraft(
         if log_cb is not None:
             log_cb(msg)
 
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    out_mid = WORK_DIR / f"quantized_{src_data.track_id}.mid"
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    out_mid = CACHE_DIR / f"quantized_{src_data.track_id}.mid"
     write_midi_data_to_file(src_data, notes, cc_events, out_mid)
 
     target_name = (new_track_name or "").strip() or f"{src_data.track_name} (Quantized)"

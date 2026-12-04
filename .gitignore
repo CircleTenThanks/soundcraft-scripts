@@ -1,5 +1,7 @@
 # 一時作業ファイル・書き出し音声・ログ・データセット
 work/
+cache/
+state/
 logs/
 datasets/
 *.wav

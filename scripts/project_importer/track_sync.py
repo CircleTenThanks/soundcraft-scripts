@@ -14,13 +14,12 @@ import numpy as np
 import soundfile as sf
 
 from scripts.common.midi_utils import (
+    CACHE_DIR,
     parse_tempo_events_from_session,
     scale_midi_tracks_via_smf,
 )
 from scripts.common.soundcraft_client import SoundCraftClient
 from scripts.project_importer.logic import assign_unique_track_colors
-
-WORK_DIR = Path(__file__).resolve().parents[2] / "work"
 
 
 @dataclass(frozen=True)
@@ -79,7 +78,7 @@ def scale_tracks_midi_notes(
         client,
         track_ids,
         factor=factor,
-        work_dir=WORK_DIR,
+        work_dir=CACHE_DIR,
         assign_colors_cb=assign_unique_track_colors,
         mute_source=mute_source,
         log_cb=log_cb,
@@ -414,7 +413,7 @@ def prepare_sync_audio_paths(
     log(f"[sync] session.inspect(full): sample_rate={sr}, tracks={track_summary}")
     tracks = {int(t["id"]): t for t in track_list if "id" in t}
     sources = {int(s["id"]): s for s in session.get("sources", []) if "id" in s}
-    base_work = (work_dir or WORK_DIR).resolve()
+    base_work = (work_dir or CACHE_DIR).resolve()
 
     ref_tr = tracks.get(ref_track_id)
     if ref_tr is None:
@@ -835,7 +834,7 @@ def analyze_track_sync(
         ref_audio_path=str(ref_audio_path),
     )
 
-    out_json = (work_dir or WORK_DIR).resolve() / "sync_plan.json"
+    out_json = (work_dir or CACHE_DIR).resolve() / "sync_plan.json"
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(
         json.dumps(
@@ -930,7 +929,7 @@ def refine_sync_by_beat_average(
 
     ref_onset_times: np.ndarray | None = None
     if refine_mode == "audio_onset":
-        cand_path = Path(plan.ref_audio_path) if plan.ref_audio_path else WORK_DIR / "sync_ref.wav"
+        cand_path = Path(plan.ref_audio_path) if plan.ref_audio_path else CACHE_DIR / "sync_ref.wav"
         if cand_path.is_file():
             y_ref, sr_onset = librosa.load(str(cand_path), sr=22050, mono=True)
             ref_onset_times = librosa.onset.onset_detect(

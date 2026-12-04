@@ -15,7 +15,10 @@ import soundfile as sf
 from scripts.common.soundcraft_client import SoundCraftClient
 
 DEFAULT_TICKS_PER_QUARTER = 960
-WORK_DIR = Path(__file__).resolve().parents[2] / "work"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+WORK_DIR = PROJECT_ROOT / "work"
+CACHE_DIR = PROJECT_ROOT / "cache"
+STATE_DIR = PROJECT_ROOT / "state"
 
 
 def parse_tempo_events_from_session(session: dict[str, Any]) -> list[tuple[int, float]]:
@@ -269,7 +272,7 @@ def scale_midi_tracks_via_smf(
     if client.ensure_connected():
         log(f"SoundCraft を起動しました (port={client.port})")
 
-    out_dir = (work_dir or WORK_DIR).resolve()
+    out_dir = (work_dir or CACHE_DIR).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     created_tracks: list[int] = []

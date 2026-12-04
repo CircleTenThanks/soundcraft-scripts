@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
+from scripts.common.midi_utils import CACHE_DIR
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
+from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.tempo_analyzer import (
     AudioAnalysisResult,
@@ -18,7 +21,7 @@ from scripts.project_importer.tempo_analyzer import (
     detect_segment_average_bpm,
     rebuild_grid_from_markers,
 )
-from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track
+from scripts.project_importer.track_sync import _bounce_single_track
 
 
 class TempoAnalysisBridge(QObject):
@@ -56,26 +59,54 @@ class TempoAnalysisBridge(QObject):
         self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
         self._selected_audio_track_index = 0
 
-        self._duration_sec = 0.0
-        self._waveform_peaks: list[float] = []
-        self._raw_beat_times: list[float] = []
-        self._beat_times: list[float] = []
+        saved = get_ui_section("tempo")
+        self._restoring = True
+        self._restored_audio_track_id: int | None = (
+            int(saved["selected_audio_track_id"])
+            if saved.get("selected_audio_track_id") is not None
+            else None
+        )
+        self._audio_path: str = str(saved.get("audio_path", ""))
 
-        self._ts_numerator = 4
-        self._ts_denominator = 4
+        self._duration_sec = float(saved.get("duration_sec", 0.0))
+        self._waveform_peaks: list[float] = [
+            float(x) for x in saved.get("waveform_peaks", []) if isinstance(x, (int, float))
+        ]
+        self._raw_beat_times: list[float] = [
+            float(x) for x in saved.get("raw_beat_times", []) if isinstance(x, (int, float))
+        ]
+        self._beat_times: list[float] = [
+            float(x) for x in saved.get("beat_times", []) if isinstance(x, (int, float))
+        ]
 
+        self._ts_numerator = int(saved.get("ts_numerator", 4))
+        self._ts_denominator = int(saved.get("ts_denominator", 4))
+
+        restored_markers: list[TempoMarker] = []
+        for m in saved.get("markers", []):
+            if isinstance(m, dict):
+                restored_markers.append(
+                    TempoMarker(
+                        bar_index=int(m.get("bar_index", 0)),
+                        time_sec=float(m.get("time_sec", 0.0)),
+                        bpm=float(m.get("bpm", 120.0)),
+                        gradual_transition=bool(m.get("gradual_transition", False)),
+                        is_locked=bool(m.get("is_locked", False)),
+                    )
+                )
         # 初期状態: 一番左に削除不可の四角マーカーを 1 つ設置
-        self._markers: list[TempoMarker] = [
+        self._markers: list[TempoMarker] = restored_markers or [
             TempoMarker(
                 bar_index=0, time_sec=0.0, bpm=120.0, gradual_transition=False, is_locked=True
             )
         ]
-        self._selected_marker_index = 0
+        sel_m = int(saved.get("selected_marker_index", 0))
+        self._selected_marker_index = sel_m if 0 <= sel_m < len(self._markers) else 0
 
-        self._music_volume = 0.75
-        self._music_muted = False
-        self._click_volume = 0.85
-        self._click_muted = False
+        self._music_volume = float(saved.get("music_volume", 0.75))
+        self._music_muted = bool(saved.get("music_muted", False))
+        self._click_volume = float(saved.get("click_volume", 0.85))
+        self._click_muted = bool(saved.get("click_muted", False))
         self._playhead_sec = 0.0
         self._playing = False
         self._busy = False
@@ -86,15 +117,66 @@ class TempoAnalysisBridge(QObject):
         self._player.set_music_volume(self._music_volume, self._music_muted)
         self._player.set_click_volume(self._click_volume, self._click_muted)
 
+        if self._audio_path and Path(self._audio_path).is_file() and self._beat_times:
+            with contextlib.suppress(Exception):
+                self._player.load_audio(self._audio_path, self._beat_times)
+
+        self._restoring = False
+
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._applyFinished.connect(self._on_apply_finished)
+        self.analysisChanged.connect(self._save_state)
+        self.markersChanged.connect(self._save_state)
+        self.selectedMarkerChanged.connect(self._save_state)
+        self.timeSignatureChanged.connect(self._save_state)
+        self.volumeChanged.connect(self._save_state)
+        self.selectedAudioTrackChanged.connect(self._save_state)
+
+    def _save_state(self) -> None:
+        if getattr(self, "_restoring", False):
+            return
+        sel_tid: int | None = None
+        if 0 <= self._selected_audio_track_index < len(self._audio_tracks):
+            sel_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
+        elif self._restored_audio_track_id is not None:
+            sel_tid = self._restored_audio_track_id
+        update_ui_section(
+            "tempo",
+            {
+                "selected_audio_track_id": sel_tid,
+                "audio_path": self._audio_path,
+                "duration_sec": self._duration_sec,
+                "waveform_peaks": self._waveform_peaks,
+                "raw_beat_times": self._raw_beat_times,
+                "beat_times": self._beat_times,
+                "ts_numerator": self._ts_numerator,
+                "ts_denominator": self._ts_denominator,
+                "markers": [
+                    {
+                        "bar_index": m.bar_index,
+                        "time_sec": m.time_sec,
+                        "bpm": m.bpm,
+                        "gradual_transition": m.gradual_transition,
+                        "is_locked": m.is_locked,
+                    }
+                    for m in self._markers
+                ],
+                "selected_marker_index": self._selected_marker_index,
+                "music_volume": self._music_volume,
+                "music_muted": self._music_muted,
+                "click_volume": self._click_volume,
+                "click_muted": self._click_muted,
+            },
+        )
 
     @Slot(list)
     def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
         prev_tid: int | None = None
         if 0 <= self._selected_audio_track_index < len(self._audio_tracks):
             prev_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
+        elif self._restored_audio_track_id is not None:
+            prev_tid = self._restored_audio_track_id
 
         self._audio_tracks = tracks
         if tracks:
@@ -133,6 +215,7 @@ class TempoAnalysisBridge(QObject):
         if result is None:
             return
 
+        self._audio_path = flac_path
         self._duration_sec = result.duration_sec
         self._waveform_peaks = result.waveform_peaks
         self._raw_beat_times = list(result.raw_beat_times or result.beat_times)
@@ -457,7 +540,7 @@ class TempoAnalysisBridge(QObject):
                         resolved = _bounce_single_track(
                             client,
                             tid,
-                            WORK_DIR / f"tempo_track_{tid}.wav",
+                            CACHE_DIR / f"tempo_track_{tid}.wav",
                             session,
                             log_cb=self._log_cb,
                         )

@@ -8,7 +8,7 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
-from scripts.common.midi_utils import render_midi_file_to_wav
+from scripts.common.midi_utils import CACHE_DIR, WORK_DIR, render_midi_file_to_wav
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
@@ -17,7 +17,6 @@ from scripts.project_importer.pattern_dataset import (
     record_session_to_datasets,
     validate_recording_prerequisites,
 )
-from scripts.project_importer.track_sync import WORK_DIR
 
 
 class DatasetBridge(QObject):
@@ -335,7 +334,8 @@ class DatasetBridge(QObject):
             self._log_cb(f"試聴ファイルが存在しません: {mid_path.name}")
             return
 
-        wav_out = WORK_DIR / "preview_pattern_clip.wav"
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        wav_out = CACHE_DIR / "preview_pattern_clip.wav"
         render_midi_file_to_wav(mid_path, wav_out, trim_leading_silence_sec=0.25)
         self._preview_player.load_audio(wav_out, [])
         self._preview_player.set_music_volume(0.85, False)

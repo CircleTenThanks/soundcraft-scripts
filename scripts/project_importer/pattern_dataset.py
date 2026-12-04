@@ -16,7 +16,7 @@ import librosa
 import mido
 import numpy as np
 
-from scripts.common.midi_utils import get_session_effective_bpm
+from scripts.common.midi_utils import CACHE_DIR, get_session_effective_bpm
 from scripts.common.soundcraft_client import SoundCraftClient
 from scripts.project_importer.chord_analyzer import (
     ChordAnalysisResult,
@@ -28,7 +28,7 @@ from scripts.project_importer.piano_transcriber import (
     load_midi_notes_for_hand_split,
     transcribe_piano_audio_to_midi,
 )
-from scripts.project_importer.track_sync import WORK_DIR, _bounce_single_track, _parse_tempo_events
+from scripts.project_importer.track_sync import _bounce_single_track, _parse_tempo_events
 
 TICKS_PER_QUARTER = 960
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -1072,7 +1072,7 @@ def _resolve_audio_track_path(
     return _bounce_single_track(
         client,
         int(track_id),
-        WORK_DIR / bounce_filename,
+        CACHE_DIR / bounce_filename,
         session,
         log_cb=log_cb,
     )
@@ -1154,7 +1154,7 @@ def record_session_to_datasets(
         else:
             raise ValueError("ピアノ演奏オーディオが指定されていません。")
 
-        transcribed_mid = WORK_DIR / f"transcribed_{song_id}.mid"
+        transcribed_mid = CACHE_DIR / f"transcribed_{song_id}.mid"
         out_mid = transcribe_piano_audio_to_midi(
             p_src,
             transcribed_mid,

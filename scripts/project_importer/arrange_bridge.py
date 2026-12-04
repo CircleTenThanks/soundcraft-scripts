@@ -9,7 +9,7 @@ import numpy as np
 import soundfile as sf
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
-from scripts.common.midi_utils import render_midi_file_to_wav
+from scripts.common.midi_utils import CACHE_DIR, WORK_DIR, render_midi_file_to_wav
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.arrange_generator import (
@@ -23,7 +23,6 @@ from scripts.project_importer.arrange_generator import (
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.logic import InstrumentPlugin, list_instrument_plugins
 from scripts.project_importer.pattern_dataset import PatternDatasetStore
-from scripts.project_importer.track_sync import WORK_DIR
 
 
 class ArrangeGeneratorBridge(QObject):
@@ -62,6 +61,17 @@ class ArrangeGeneratorBridge(QObject):
         self._instrument_labels: list[str] = ["既定 (subtractive_synth)"]
 
         saved = get_ui_section("arrange")
+        self._restoring = True
+        self._restored_audio_id: int | None = (
+            int(saved["audio_track_id"]) if saved.get("audio_track_id") is not None else None
+        )
+        self._restored_melody_id: int | None = (
+            int(saved["melody_track_id"]) if saved.get("melody_track_id") is not None else None
+        )
+        self._restored_bass_id: int | None = (
+            int(saved["bass_track_id"]) if saved.get("bass_track_id") is not None else None
+        )
+        self._restored_instrument_label = str(saved.get("instrument_label", ""))
         self._sel_audio = 0
         self._sel_melody = 0
         self._sel_bass = 0
@@ -81,24 +91,48 @@ class ArrangeGeneratorBridge(QObject):
         self._player = AudioClickPreviewPlayer(parent=self)
         self._playhead_sec = 0.0
         self._playing = False
-        self._music_volume = 0.60
-        self._click_volume = 0.50
-        self._arrange_volume = 0.90
-        self._music_muted = False
-        self._click_muted = True
-        self._play_with_arrange = True
+        self._music_volume = float(saved.get("music_volume", 0.60))
+        self._click_volume = float(saved.get("click_volume", 0.50))
+        self._arrange_volume = float(saved.get("arrange_volume", 0.90))
+        self._music_muted = bool(saved.get("music_muted", False))
+        self._click_muted = bool(saved.get("click_muted", True))
+        self._play_with_arrange = bool(saved.get("play_with_arrange", True))
+        self._restoring = False
 
         self._player.positionChanged.connect(self._on_pos_changed)
         self._player.playingChanged.connect(self._on_playing_changed)
         self._sessionLoaded.connect(self._on_session_loaded)
         self._generationDone.connect(self._on_generation_done)
         self._taskFinished.connect(self._on_task_finished)
+        self.selectionChanged.connect(self._save_state)
 
     def _log_ui(self, control: str, detail: str = "") -> None:
         if self._log_ui_cb is not None:
             self._log_ui_cb("アレンジ自動生成", control, detail)
 
     def _save_state(self) -> None:
+        if getattr(self, "_restoring", False):
+            return
+        aud_id = (
+            int(self._audio_tracks[self._sel_audio]["id"])
+            if 0 <= self._sel_audio < len(self._audio_tracks)
+            else self._restored_audio_id
+        )
+        mel_id = (
+            int(self._midi_tracks[self._sel_melody]["id"])
+            if 0 <= self._sel_melody < len(self._midi_tracks)
+            else self._restored_melody_id
+        )
+        bas_id = (
+            int(self._midi_tracks[self._sel_bass]["id"])
+            if 0 <= self._sel_bass < len(self._midi_tracks)
+            else self._restored_bass_id
+        )
+        inst_label = (
+            self._instrument_labels[self._sel_instrument]
+            if 0 <= self._sel_instrument < len(self._instrument_labels)
+            else self._restored_instrument_label
+        )
         update_ui_section(
             "arrange",
             {
@@ -107,6 +141,16 @@ class ArrangeGeneratorBridge(QObject):
                 "include_bass": self._include_bass,
                 "apply_cleanup": self._apply_cleanup,
                 "apply_hand_split": self._apply_hand_split,
+                "audio_track_id": aud_id,
+                "melody_track_id": mel_id,
+                "bass_track_id": bas_id,
+                "instrument_label": inst_label,
+                "music_volume": self._music_volume,
+                "music_muted": self._music_muted,
+                "click_volume": self._click_volume,
+                "click_muted": self._click_muted,
+                "arrange_volume": self._arrange_volume,
+                "play_with_arrange": self._play_with_arrange,
             },
         )
 
@@ -130,6 +174,21 @@ class ArrangeGeneratorBridge(QObject):
         if isinstance(session, dict):
             self._session = session
             tracks = [t for t in session.get("tracks", []) if isinstance(t, dict) and "id" in t]
+            prev_aud = (
+                int(self._audio_tracks[self._sel_audio]["id"])
+                if 0 <= self._sel_audio < len(self._audio_tracks)
+                else self._restored_audio_id
+            )
+            prev_mel = (
+                int(self._midi_tracks[self._sel_melody]["id"])
+                if 0 <= self._sel_melody < len(self._midi_tracks)
+                else self._restored_melody_id
+            )
+            prev_bas = (
+                int(self._midi_tracks[self._sel_bass]["id"])
+                if 0 <= self._sel_bass < len(self._midi_tracks)
+                else self._restored_bass_id
+            )
             self._audio_tracks = [t for t in tracks if t.get("kind") == "audio"]
             self._midi_tracks = [t for t in tracks if t.get("kind") in {"instrument", "midi"}]
             self._audio_labels = (
@@ -142,8 +201,15 @@ class ArrangeGeneratorBridge(QObject):
                 if self._midi_tracks
                 else ["(MIDI トラックなし)"]
             )
-            self._sel_audio = 0
-            self._sel_melody = next(
+            self._sel_audio = (
+                next(
+                    (i for i, t in enumerate(self._audio_tracks) if int(t["id"]) == prev_aud),
+                    0,
+                )
+                if prev_aud is not None
+                else 0
+            )
+            default_mel = next(
                 (
                     i
                     for i, t in enumerate(self._midi_tracks)
@@ -153,13 +219,29 @@ class ArrangeGeneratorBridge(QObject):
                 ),
                 0,
             )
-            self._sel_bass = next(
+            self._sel_melody = (
+                next(
+                    (i for i, t in enumerate(self._midi_tracks) if int(t["id"]) == prev_mel),
+                    default_mel,
+                )
+                if prev_mel is not None
+                else default_mel
+            )
+            default_bas = next(
                 (
                     i
                     for i, t in enumerate(self._midi_tracks)
                     if any(k in str(t.get("name", "")).lower() for k in ("bass", "ベース"))
                 ),
                 min(1, max(0, len(self._midi_tracks) - 1)),
+            )
+            self._sel_bass = (
+                next(
+                    (i for i, t in enumerate(self._midi_tracks) if int(t["id"]) == prev_bas),
+                    default_bas,
+                )
+                if prev_bas is not None
+                else default_bas
             )
 
         if instruments:
@@ -168,7 +250,11 @@ class ArrangeGeneratorBridge(QObject):
                 "既定 (subtractive_synth)",
                 *[p.display_label for p in instruments],
             ]
-            if self._sel_instrument >= len(self._instrument_options):
+            if self._restored_instrument_label in self._instrument_labels:
+                self._sel_instrument = self._instrument_labels.index(
+                    self._restored_instrument_label
+                )
+            elif self._sel_instrument >= len(self._instrument_options):
                 self._sel_instrument = 0
 
         self.tracksChanged.emit()
@@ -211,8 +297,9 @@ class ArrangeGeneratorBridge(QObject):
     def _refresh_preview_audio(self) -> None:
         if not self._plan:
             return
-        preview_mid = WORK_DIR / "arrange_preview.mid"
-        preview_wav = WORK_DIR / "arrange_preview_midi.wav"
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        preview_mid = CACHE_DIR / "arrange_preview.mid"
+        preview_wav = CACHE_DIR / "arrange_preview_midi.wav"
         write_notes_to_smf(
             preview_mid,
             self._plan.merged_notes,

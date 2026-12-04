@@ -13,6 +13,7 @@ ApplicationWindow {
     property string currentMenuId: "import"
     property var currentMenuTags: []
     property string currentMenuTitle: "素材インポート＆音源設定"
+    property var currentNextMenus: []
     property bool sidebarVisible: true
 
     required property var arrangeBridge
@@ -47,6 +48,8 @@ ApplicationWindow {
             }
         }
         window.currentMenuId = menuId;
+        window.currentNextMenus = window.bridge.nextMenusFor(menuId);
+        window.bridge.saveActiveMenu(menuId);
         if (found) {
             window.currentMenuTitle = found.title || menuId;
             window.currentMenuCategory = found.category || "";
@@ -84,6 +87,11 @@ ApplicationWindow {
     title: "SoundCraft 統合制作スタジオ (project_importer)"
     visible: true
     width: 1120
+
+    Component.onCompleted: {
+        const savedId = String(window.bridge.activeMenuId || "import");
+        window.selectMenu(savedId);
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -548,6 +556,14 @@ ApplicationWindow {
                         descriptionText: window.currentMenuDesc
                         tags: window.currentMenuTags
                         titleText: window.currentMenuTitle
+                    }
+                }
+
+                NextMenuLinksBar {
+                    Layout.fillWidth: true
+                    nextMenus: window.currentNextMenus
+                    onMenuSelected: function (menuId) {
+                        window.selectMenu(menuId);
                     }
                 }
 

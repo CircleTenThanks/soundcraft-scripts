@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import threading
-from dataclasses import replace
+from dataclasses import asdict, replace
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
+from scripts.common.midi_utils import CACHE_DIR
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.hand_splitter import (
+    HandNote,
     HandSplitPlan,
+    SplitWarning,
     apply_hand_split_to_soundcraft,
     build_hand_split_plan,
     build_split_summary,
@@ -52,13 +57,17 @@ class HandSplitBridge(QObject):
         self._selected_track_index = 0
 
         saved = get_ui_section("split")
+        self._restoring = True
+        self._restored_track_id: int | None = (
+            int(saved["selected_track_id"]) if saved.get("selected_track_id") is not None else None
+        )
         self._split_pitch = int(saved.get("split_pitch", 60))
         self._max_span = int(saved.get("max_span", 14))
         self._max_fingers = int(saved.get("max_fingers", 5))
-        self._rh_track_name = "Right Hand"
-        self._lh_track_name = "Left Hand"
+        self._rh_track_name = str(saved.get("rh_track_name", "Right Hand"))
+        self._lh_track_name = str(saved.get("lh_track_name", "Left Hand"))
         self._mute_source = bool(saved.get("mute_source", True))
-        self._zoom = 1.0
+        self._zoom = float(saved.get("zoom", 1.0))
         self._playhead_sec = 0.0
 
         self._session: dict[str, Any] = {}
@@ -72,9 +81,40 @@ class HandSplitBridge(QObject):
         )
         self._busy = False
 
+        autosave_raw = str(saved.get("autosave_json_path", "")).strip()
+        if autosave_raw and Path(autosave_raw).is_file():
+            try:
+                raw = json.loads(Path(autosave_raw).read_text(encoding="utf-8"))
+                notes_list = [HandNote(**n) for n in raw.get("notes", []) if isinstance(n, dict)]
+                warnings_list = [
+                    SplitWarning(**w) for w in raw.get("warnings", []) if isinstance(w, dict)
+                ]
+                self._plan = HandSplitPlan(
+                    source_track_id=int(raw.get("source_track_id", 0)),
+                    source_track_name=str(raw.get("source_track_name", "Piano")),
+                    sample_rate=int(raw.get("sample_rate", 48000)),
+                    bpm=float(raw.get("bpm", 120.0)),
+                    beats_per_bar=int(raw.get("beats_per_bar", 4)),
+                    split_pitch=int(raw.get("split_pitch", self._split_pitch)),
+                    max_span=int(raw.get("max_span", self._max_span)),
+                    max_fingers=int(raw.get("max_fingers", self._max_fingers)),
+                    notes=notes_list,
+                    warnings=warnings_list,
+                    total_ticks=int(raw.get("total_ticks", 0)),
+                    summary_text=str(raw.get("summary_text", self._summary_text)),
+                )
+                self._sync_preview_from_plan()
+            except Exception:
+                self._plan = None
+
+        self._restoring = False
+
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._notesLoaded.connect(self._on_notes_loaded)
         self._taskFinished.connect(self._on_task_finished)
+        self.tracksChanged.connect(self._save_state)
+        self.paramsChanged.connect(self._save_state)
+        self.previewChanged.connect(self._save_state)
 
     @Property(list, notify=tracksChanged)
     def trackLabels(self) -> list[str]:
@@ -102,13 +142,50 @@ class HandSplitBridge(QObject):
         return self._split_pitch
 
     def _save_state(self) -> None:
+        if getattr(self, "_restoring", False):
+            return
+        autosave_path = ""
+        if self._plan is not None:
+            try:
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                target = CACHE_DIR / "split_autosave.json"
+                payload = {
+                    "source_track_id": self._plan.source_track_id,
+                    "source_track_name": self._plan.source_track_name,
+                    "sample_rate": self._plan.sample_rate,
+                    "bpm": self._plan.bpm,
+                    "beats_per_bar": self._plan.beats_per_bar,
+                    "split_pitch": self._plan.split_pitch,
+                    "max_span": self._plan.max_span,
+                    "max_fingers": self._plan.max_fingers,
+                    "total_ticks": self._plan.total_ticks,
+                    "summary_text": self._plan.summary_text,
+                    "notes": [asdict(n) for n in self._plan.notes],
+                    "warnings": [asdict(w) for w in self._plan.warnings],
+                }
+                target.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                autosave_path = str(target)
+            except Exception:
+                autosave_path = ""
+        sel_tid: int | None = None
+        if 0 <= self._selected_track_index < len(self._tracks):
+            sel_tid = int(self._tracks[self._selected_track_index]["id"])
+        elif self._restored_track_id is not None:
+            sel_tid = self._restored_track_id
         update_ui_section(
             "split",
             {
+                "selected_track_id": sel_tid,
                 "split_pitch": self._split_pitch,
                 "max_span": self._max_span,
                 "max_fingers": self._max_fingers,
+                "rh_track_name": self._rh_track_name,
+                "lh_track_name": self._lh_track_name,
                 "mute_source": self._mute_source,
+                "zoom": self._zoom,
+                "autosave_json_path": autosave_path,
             },
         )
 
@@ -269,13 +346,25 @@ class HandSplitBridge(QObject):
 
     @Slot(list)
     def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
+        prev_tid: int | None = None
+        if 0 <= self._selected_track_index < len(self._tracks):
+            prev_tid = int(self._tracks[self._selected_track_index]["id"])
+        elif self._restored_track_id is not None:
+            prev_tid = self._restored_track_id
         self._tracks = tracks
         if tracks:
             self._track_labels = [f"{t['name']} ({t['kind']}, id:{t['id']})" for t in tracks]
-            self._selected_track_index = 0
-            name = str(tracks[0].get("name", "Piano"))
-            self._rh_track_name = f"{name} (RH)"
-            self._lh_track_name = f"{name} (LH)"
+            keep_idx = (
+                next((i for i, t in enumerate(tracks) if int(t["id"]) == prev_tid), 0)
+                if prev_tid is not None
+                else 0
+            )
+            self._selected_track_index = keep_idx
+            name = str(tracks[keep_idx].get("name", "Piano"))
+            if not self._rh_track_name or self._rh_track_name == "Right Hand":
+                self._rh_track_name = f"{name} (RH)"
+            if not self._lh_track_name or self._lh_track_name == "Left Hand":
+                self._lh_track_name = f"{name} (LH)"
         else:
             self._track_labels = ["(MIDIトラックなし)"]
             self._selected_track_index = 0

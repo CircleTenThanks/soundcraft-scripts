@@ -83,75 +83,11 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        title: "倍速補正 & 類似度解析オプション"
+        title: "類似度解析・同期オプション（倍率変換は「MIDI テンポ倍率・速度変換」メニューに集約）"
 
         ColumnLayout {
             anchors.fill: parent
             spacing: 8
-
-            Flow {
-                Layout.fillWidth: true
-                spacing: 8
-
-                RowLayout {
-                    spacing: 6
-
-                    Label {
-                        text: "MIDI ノート倍率補正:"
-                    }
-
-                    ComboBox {
-                        id: scaleCombo
-
-                        Layout.preferredWidth: 250
-                        currentIndex: root.syncBridge.scaleModeIndex
-                        enabled: !root.syncBridge.busy
-                        model: ["そのまま (1.0x)", "2 倍にする (2.0x: 60→120BPM 等)", "0.5 倍にする (0.5x)", "任意テンポから変換 (録音BPM指定)"]
-                        onActivated: function (idx) {
-                            root.syncBridge.scaleModeIndex = idx;
-                        }
-                    }
-
-                    Label {
-                        text: "録音時 BPM:"
-                        visible: root.syncBridge.scaleModeIndex === 3
-                    }
-
-                    TextField {
-                        id: recordedBpmField
-
-                        Layout.preferredWidth: 72
-                        enabled: !root.syncBridge.busy
-                        placeholderText: "120.0"
-                        selectByMouse: true
-                        text: root.syncBridge.recordedBpm.toFixed(1)
-                        visible: root.syncBridge.scaleModeIndex === 3
-                        validator: DoubleValidator {
-                            bottom: 20.0
-                            decimals: 2
-                            top: 400.0
-                        }
-                        onEditingFinished: {
-                            const v = parseFloat(recordedBpmField.text);
-                            if (!isNaN(v)) {
-                                root.syncBridge.recordedBpm = v;
-                            }
-                        }
-                    }
-                }
-
-                Button {
-                    enabled: !root.syncBridge.busy && root.syncBridge.scaleModeIndex > 0
-                    text: "選択対象トラックのノートを変換"
-                    onClicked: {
-                        const v = parseFloat(recordedBpmField.text);
-                        if (!isNaN(v) && v >= 20.0 && v <= 400.0) {
-                            root.syncBridge.recordedBpm = v;
-                        }
-                        root.syncBridge.scaleTargetNotes();
-                    }
-                }
-            }
 
             Flow {
                 Layout.fillWidth: true

@@ -10,7 +10,11 @@ from typing import Any
 import librosa
 import mido
 
-from scripts.common.midi_utils import get_session_effective_bpm, import_midi_file_to_soundcraft
+from scripts.common.midi_utils import (
+    CACHE_DIR,
+    get_session_effective_bpm,
+    import_midi_file_to_soundcraft,
+)
 from scripts.common.soundcraft_client import SoundCraftClient
 from scripts.project_importer.chord_analyzer import (
     ChordAnalysisResult,
@@ -44,7 +48,7 @@ from scripts.project_importer.pattern_dataset import (
     apply_velocity_dynamics_pattern,
     extract_segment_audio_features,
 )
-from scripts.project_importer.track_sync import WORK_DIR, _parse_tempo_events
+from scripts.project_importer.track_sync import _parse_tempo_events
 
 
 @dataclass(frozen=True)
@@ -784,12 +788,12 @@ def apply_arrangement_to_soundcraft(
         if log_cb is not None:
             log_cb(msg)
 
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     created_ids: list[int] = []
 
     if split_hands and plan.rh_notes and plan.lh_notes:
-        rh_mid = WORK_DIR / "arrange_out_rh.mid"
-        lh_mid = WORK_DIR / "arrange_out_lh.mid"
+        rh_mid = CACHE_DIR / "arrange_out_rh.mid"
+        lh_mid = CACHE_DIR / "arrange_out_lh.mid"
         write_notes_to_smf(
             rh_mid, plan.rh_notes, plan.cc64_events, bpm=plan.bpm, beats_per_bar=plan.beats_per_bar
         )
@@ -816,7 +820,7 @@ def apply_arrangement_to_soundcraft(
         created_ids.extend(rh_ids)
         created_ids.extend(lh_ids)
     else:
-        full_mid = WORK_DIR / "arrange_out_full.mid"
+        full_mid = CACHE_DIR / "arrange_out_full.mid"
         write_notes_to_smf(
             full_mid,
             plan.merged_notes,

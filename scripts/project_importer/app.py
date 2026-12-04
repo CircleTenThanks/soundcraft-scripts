@@ -110,24 +110,6 @@ MENU_CATALOG: list[dict[str, Any]] = [
         "planned": False,
     },
     {
-        "id": "audio_stretch",
-        "category": "2. 音声前処理・採譜",
-        "title": "オーディオ伸縮・トランジェント補正",
-        "description": (
-            "AudioSuite や Elastic Audio を用いたオーディオクリップの伸縮・"
-            "タイミング補正ツール（実装予定）。"
-        ),
-        "tags": [
-            "オーディオストレッチ",
-            "タイムストレッチ",
-            "トランジェント",
-            "AudioSuite",
-            "伸縮",
-            "音声同期",
-        ],
-        "planned": True,
-    },
-    {
         "id": "midi_scale",
         "category": "3. MIDI 編集・演奏整形",
         "title": "MIDI テンポ倍率・速度変換",
@@ -329,6 +311,58 @@ MENU_CATALOG: list[dict[str, Any]] = [
 ]
 
 
+NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
+    "import": [
+        ("tempo", "取り込んだオーディオのテンポ・1拍目・拍子を確定します"),
+        ("transcribe", "ピアノ音声から MIDI 採譜を実行します"),
+        ("chord", "オーディオのコード進行・キーを検出します"),
+    ],
+    "tempo": [
+        ("chord", "確定した拍グリッド上でコード・キーを検出します"),
+        ("transcribe", "確定拍に揃えてピアノ音声を MIDI 変換します"),
+        ("sync", "既存 MIDI とオーディオの同期を行います"),
+    ],
+    "transcribe": [
+        ("midi_scale", "録音テンポとのズレや倍速/半速を補正します"),
+        ("quantize", "重複・サステイン・クオンタイズで演奏を整えます"),
+        ("split", "単一 MIDI を右手/左手へ分離します"),
+        ("sync", "基準オーディオと 1 拍ごとに同期します"),
+    ],
+    "midi_scale": [
+        ("sync", "倍率調整後のトラックを基準音声へ同期します"),
+        ("quantize", "クオンタイズ・クリーンアップで仕上げます"),
+        ("split", "右手/左手トラックへ分離します"),
+    ],
+    "sync": [
+        ("quantize", "同期済み MIDI の重複・長さをクリーンアップします"),
+        ("split", "同期済み MIDI を右手/左手へ分離します"),
+        ("chord", "コード検出・コードトラック編集へ進みます"),
+    ],
+    "quantize": [
+        ("split", "整形済み MIDI を右手/左手へ分離します"),
+        ("dataset", "アレンジパターン＆抑揚データセットへ収録します"),
+        ("chord", "コード検出＆コード・キー編集へ進みます"),
+    ],
+    "split": [
+        ("dataset", "左右手分離済み MIDI をデータセットへ収録します"),
+        ("arrange_gen", "収録済みデータセットでアレンジ自動生成を行います"),
+    ],
+    "chord": [
+        ("dataset", "確定コード進行を用いてパターン＆抑揚を収録します"),
+        ("arrange_gen", "確定コード進行と骨格 MIDI からアレンジを生成します"),
+    ],
+    "dataset": [
+        ("arrange_gen", "蓄積データセットを使ってピアノアレンジを自動生成します"),
+        ("chord", "コード進行の微調整・確定を行います"),
+    ],
+    "arrange_gen": [
+        ("quantize", "生成アレンジ MIDI のクオンタイズ・クリーンアップを微調整します"),
+        ("split", "生成結果の右手/左手割り当てを個別編集します"),
+        ("dataset", "新規パターンをデータセットへ追加収録します"),
+    ],
+}
+
+
 def _empty_media_item() -> dict[str, Any]:
     return {
         "path": "",
@@ -351,6 +385,7 @@ class ProjectImporterBridge(QObject):
     selectedSaveTrackIndexChanged = Signal()
     presetSaveNameChanged = Signal()
     volumeChanged = Signal()
+    activeMenuChanged = Signal()
     busyChanged = Signal()
     logTextChanged = Signal()
 
@@ -361,7 +396,9 @@ class ProjectImporterBridge(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         saved = get_ui_section("importer")
+        app_saved = get_ui_section("app")
         self._port = int(saved.get("port", 7801))
+        self._active_menu_id = str(app_saved.get("active_menu_id", "import")) or "import"
         self._media_items: list[dict[str, Any]] = [_empty_media_item()]
 
         self._instrument_options: list[InstrumentPlugin | None] = [None]
@@ -439,6 +476,33 @@ class ProjectImporterBridge(QObject):
     def menuItems(self) -> list[dict[str, Any]]:
         """カテゴリ分けされた検索可能メニュー定義一覧を返す。"""
         return MENU_CATALOG
+
+    @Property(str, notify=activeMenuChanged)
+    def activeMenuId(self) -> str:
+        """前回開いていたメニュー ID を返す。"""
+        return self._active_menu_id
+
+    @Slot(str)
+    def saveActiveMenu(self, menu_id: str) -> None:
+        """現在のアクティブメニュー ID を app 状態へ保存する。"""
+        cleaned = str(menu_id).strip() or "import"
+        valid_ids = {str(m["id"]) for m in MENU_CATALOG}
+        if cleaned not in valid_ids:
+            cleaned = "import"
+        if self._active_menu_id != cleaned:
+            self._active_menu_id = cleaned
+            self.activeMenuChanged.emit()
+        update_ui_section("app", {"active_menu_id": cleaned})
+
+    @Slot(str, result=list)
+    def nextMenusFor(self, menu_id: str) -> list[dict[str, str]]:
+        """指定メニューの次に進む有力候補メニューリストを優先順で返す。"""
+        title_map = {str(m["id"]): str(m["title"]) for m in MENU_CATALOG}
+        out: list[dict[str, str]] = []
+        for target_id, reason in NEXT_MENU_MAP.get(str(menu_id).strip(), []):
+            if target_id in title_map:
+                out.append({"id": target_id, "title": title_map[target_id], "reason": reason})
+        return out
 
     @Slot(str, int, str)
     def logMenuSearch(self, query: str, hit_count: int, selected_menu_id: str = "") -> None:
