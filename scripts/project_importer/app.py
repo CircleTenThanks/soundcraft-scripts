@@ -33,6 +33,7 @@ from scripts.project_importer.split_bridge import HandSplitBridge
 from scripts.project_importer.sync_bridge import TrackSyncBridge
 from scripts.project_importer.tempo_bridge import TempoAnalysisBridge
 from scripts.project_importer.transcribe_bridge import AudioToMidiBridge
+from scripts.project_importer.velocity_bridge import VelocityApplyBridge
 
 MENU_CATALOG: list[dict[str, Any]] = [
     {
@@ -211,10 +212,10 @@ MENU_CATALOG: list[dict[str, Any]] = [
         "title": "ベロシティ・抑揚単独適用",
         "description": (
             "蓄積した抑揚データセットを用い、元の音源に合った既存ピアノ MIDI へ"
-            "強弱表情を後付けします（実装予定）。"
+            "強弱表情を後付け・試聴比較して SoundCraft へ反映します。"
         ),
         "tags": ["抑揚", "ベロシティ", "強弱", "ダイナミクス", "表情付け", "後付け"],
-        "planned": True,
+        "planned": False,
     },
     {
         "id": "chord",
@@ -343,12 +344,19 @@ NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
         ("chord", "コード検出・コードトラック編集へ進みます"),
     ],
     "quantize": [
+        ("velocity_apply", "整形済み MIDI へ抑揚データセットから強弱表情を付与します"),
         ("melody_bass", "整形済み MIDI から主旋律・ベース骨格を抽出・検証します"),
         ("split", "整形済み MIDI を右手/左手へ分離します"),
         ("dataset", "アレンジパターン＆抑揚データセットへ収録します"),
         ("chord", "コード検出＆コード・キー編集へ進みます"),
     ],
+    "velocity_apply": [
+        ("split", "抑揚適用済み MIDI を右手/左手へ分離します"),
+        ("dataset", "パターン＆抑揚データセットへ収録します"),
+        ("arrange_gen", "ピアノアレンジ自動生成へ進みます"),
+    ],
     "split": [
+        ("velocity_apply", "左右手分離済みトラックへ強弱抑揚を後付けします"),
         ("dataset", "左右手分離済み MIDI をデータセットへ収録します"),
         ("arrange_gen", "収録済みデータセットでアレンジ自動生成を行います"),
     ],
@@ -1033,6 +1041,11 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
+    velocity_bridge = VelocityApplyBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
@@ -1048,6 +1061,7 @@ def main() -> int:
             "transcribeBridge": transcribe_bridge,
             "arrangeBridge": arrange_bridge,
             "melodyBassBridge": melody_bass_bridge,
+            "velocityBridge": velocity_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

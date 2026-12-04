@@ -431,12 +431,15 @@ def write_simple_notes_smf(
     events: list[tuple[int, int, mido.Message]] = []
     for n in notes:
         if isinstance(n, dict):
-            on_t = max(0, int(n.get("abs_ticks", 0)))
+            on_t = max(0, int(n.get("abs_ticks", n.get("start_ticks", 0))))
             dur_t = max(1, int(n.get("length_ticks", 1)))
             pitch = max(0, min(127, int(n.get("pitch", 60))))
             vel = max(1, min(127, int(n.get("velocity", 80))))
         else:
-            on_t = max(0, int(getattr(n, "abs_ticks", 0)))
+            raw_on = getattr(n, "abs_ticks", None)
+            if raw_on is None:
+                raw_on = getattr(n, "start_ticks", 0)
+            on_t = max(0, int(raw_on))
             dur_t = max(1, int(getattr(n, "length_ticks", 1)))
             pitch = max(0, min(127, int(getattr(n, "pitch", 60))))
             vel = max(1, min(127, int(getattr(n, "velocity", 80))))

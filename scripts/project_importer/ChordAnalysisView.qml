@@ -193,9 +193,9 @@ ColumnLayout {
                 Item {
                     id: timelineContent
 
-                    height: trackScroll.availableHeight > 0 ? trackScroll.availableHeight : 176
+                    height: trackScroll.height > 16 ? trackScroll.height - 16 : 176
                     implicitWidth: width
-                    width: Math.max(trackScroll.availableWidth, trackScroll.availableWidth * zoomSlider.value)
+                    width: Math.min(32000, Math.max(100, trackScroll.width, trackScroll.width * zoomSlider.value))
                     onWidthChanged: trackScroll.syncContentWidth()
 
                     TimelineRuler {
@@ -435,7 +435,11 @@ ColumnLayout {
                                 id: splitGuideCanvas
 
                                 anchors.fill: parent
+                                renderTarget: Canvas.Image
                                 onPaint: {
+                                    if (width <= 0 || height <= 0) {
+                                        return;
+                                    }
                                     const ctx = getContext("2d");
                                     ctx.clearRect(0, 0, width, height);
                                     if (!splitHoverOverlay.visible || splitHoverOverlay.hoverSnapX < 0) {
@@ -523,10 +527,14 @@ ColumnLayout {
                             id: waveGuideCanvas
 
                             anchors.fill: parent
+                            renderTarget: Canvas.Image
                             onPaint: {
-                                const ctx = getContext("2d");
                                 const w = width;
                                 const h = height;
+                                if (w <= 0 || h <= 0) {
+                                    return;
+                                }
+                                const ctx = getContext("2d");
                                 ctx.clearRect(0, 0, w, h);
 
                                 const dur = root.chordBridge.durationSec;
@@ -556,16 +564,6 @@ ColumnLayout {
                                         ctx.fillRect(x, midY - amp, Math.max(1, w / n), amp * 2);
                                     }
                                 }
-
-                                if (dur > 0) {
-                                    const px = (root.chordBridge.playheadSec / dur) * w;
-                                    ctx.strokeStyle = "#ff4d4f";
-                                    ctx.lineWidth = 1.5;
-                                    ctx.beginPath();
-                                    ctx.moveTo(px, 0);
-                                    ctx.lineTo(px, h);
-                                    ctx.stroke();
-                                }
                             }
 
                             Connections {
@@ -575,14 +573,16 @@ ColumnLayout {
                                 function onDurationSecChanged() {
                                     waveGuideCanvas.requestPaint();
                                 }
-                                function onPlayheadSecChanged() {
-                                    waveGuideCanvas.requestPaint();
-                                }
                                 function onWaveformPeaksChanged() {
                                     waveGuideCanvas.requestPaint();
                                 }
                                 target: root.chordBridge
                             }
+                        }
+
+                        PlayheadOverlay {
+                            durationSec: root.chordBridge.durationSec
+                            playheadSec: root.chordBridge.playheadSec
                         }
 
                         MouseArea {
@@ -1182,10 +1182,14 @@ ColumnLayout {
 
                             anchors.fill: parent
                             anchors.margins: 3
+                            renderTarget: Canvas.Image
                             onPaint: {
-                                const ctx = getContext("2d");
                                 const w = width;
                                 const h = height;
+                                if (w <= 0 || h <= 0) {
+                                    return;
+                                }
+                                const ctx = getContext("2d");
                                 ctx.clearRect(0, 0, w, h);
 
                                 const active = root.chordBridge.editorPreviewNotes || [];

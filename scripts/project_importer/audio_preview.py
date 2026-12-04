@@ -49,6 +49,7 @@ class AudioClickPreviewPlayer(QObject):
         self._click = np.zeros(0, dtype=np.float32)
         self._overlay = np.zeros(0, dtype=np.float32)
         self._cursor = 0
+        self._last_emitted_sec = -1.0
         self._music_volume = 0.75
         self._click_volume = 0.85
         self._music_muted = False
@@ -56,6 +57,7 @@ class AudioClickPreviewPlayer(QObject):
         self._overlay_enabled = False
         self._overlay_volume = 0.75
         self._playing = False
+        self._last_emitted_sec = -1.0
 
         self._pump_timer = QTimer(self)
         self._pump_timer.setInterval(20)
@@ -75,6 +77,7 @@ class AudioClickPreviewPlayer(QObject):
         self._music = data.astype(np.float32)
         self._click = _build_click_track(len(self._music), self._sample_rate, beat_times)
         self._cursor = 0
+        self._last_emitted_sec = -1.0
         if self._sink is not None:
             self._sink.deleteLater()
             self._sink = None
@@ -155,6 +158,7 @@ class AudioClickPreviewPlayer(QObject):
         if self._playing:
             self._playing = False
             self.playingChanged.emit(False)
+        self._last_emitted_sec = -1.0
 
     def pause(self) -> None:
         """再生を一時停止する（stop と同等に現在位置を保持）。"""
@@ -166,7 +170,9 @@ class AudioClickPreviewPlayer(QObject):
             return
         target = int(max(0.0, seconds) * self._sample_rate)
         self._cursor = min(target, len(self._music))
-        self.positionChanged.emit(self._cursor / float(self._sample_rate))
+        cur_sec = self._cursor / float(self._sample_rate)
+        self._last_emitted_sec = cur_sec
+        self.positionChanged.emit(cur_sec)
 
     def _on_pump(self) -> None:
         if self._sink is None or self._io is None:
@@ -188,7 +194,9 @@ class AudioClickPreviewPlayer(QObject):
             if written > 0:
                 self._cursor += written // 4
 
-        self.positionChanged.emit(self._cursor / float(self._sample_rate))
+        cur_sec = self._cursor / float(self._sample_rate)
+        self._last_emitted_sec = cur_sec
+        self.positionChanged.emit(cur_sec)
         if self._cursor >= len(self._music) and self._sink.bytesFree() >= self._sink.bufferSize():
             self.stop()
 

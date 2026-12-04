@@ -251,17 +251,48 @@
 ## フェーズ 19：ベロシティ・抑揚単独適用画面（`velocity_apply`）の実装
 > 要件定義 第 9.1(4) 節対応。蓄積済み `datasets/velocity_dynamics/` と `pattern_dataset.py` の抑揚適用ロジックを共通利用し、既存のピアノ MIDI へ自然な強弱表情のみを後付けできるようにする。
 
-- [ ] 抑揚単独適用モジュール（`velocity_applicator.py`）を実装する
+- [x] 抑揚単独適用モジュール（`velocity_applicator.py`）を実装する
   - 重複実装を避け、`pattern_dataset.py`（`VelocityDynamicsStore`, `extract_segment_audio_features`, `apply_velocity_dynamics_pattern`）および `midi_utils.py`（SMF 経由の `CC#64` 保持・クリップ長維持再取り込み）を共通利用する
   - 対象 MIDI トラック（単一または RH/LH 複数選択）＋基準オーディオ＋コード進行から小節別ダイナミクス適合パターンを選出し、適用強度倍率（`0〜200%`）・最低/最高ベロシティ下限上限を反映できるようにする
-- [ ] ベロシティ・抑揚単独適用 UI（`VelocityApplyView.qml` / `velocity_bridge.py`）を実装し、`app.py` / `Main.qml` の `velocity_apply` 枠へ接続する
+- [x] ベロシティ・抑揚単独適用 UI（`VelocityApplyView.qml` / `velocity_bridge.py`）を実装し、`app.py` / `Main.qml` の `velocity_apply` 枠へ接続する
   - 小節単位での原曲盛り上がり・適用前後のベロシティ平均/強弱カーブ比較表示、および `PlaybackTransportBar.qml` による原曲＋抑揚反映後 MIDI の同時試聴を提供する
   - 調整パラメータ・適用結果を `state/velocity_apply.json` へ自動保存・復元し、SoundCraft へ新規トラック出力（固有カラー・元トラックミュート選択可）する
-- [ ] `NEXT_MENU_MAP` 導線連携、適用前後比較・`CC#64` 保持テスト、および `./scripts/lint.sh --check` 通過を確認する
+- [ ] `NEXT_MENU_MAP` 導線連携、適用前後比較・`CC#64` 保持テスト、および `./scripts/lint.sh --check` 通過を確認する（自動テスト・全再生分岐・オフスクリーン QML 検証・`./scripts/lint.sh --check` 通過済み、SoundCraft 実機出力確認待ち）
 
 ---
 
-## フェーズ 20：MusicXML / 楽譜エクスポート画面（`musicxml_export`）の実装
+## フェーズ 20：4K 高解像度環境でのタイムライン再生高速化（プレイヘッド分離・可視範囲描画）
+> 実現性：極高（根本原因特定済み）。現状は再生中 20〜30fps で全幅 `Canvas.requestPaint()` を実行して数千ノート＋4K ピクセルを再描画しているため CPU/GPU 負荷が限界に達している。プレイヘッドを軽量 `Rectangle` に分離するだけで再生中の `Canvas` 再描画負荷をほぼゼロに削減できる。
+
+- [x] 全タイムラインビュー（`BeatTimelineView.qml`, `ChordAnalysisView.qml`, `HandSplitView.qml`, `MelodyBassView.qml`, `VelocityApplyView.qml`）の `Canvas` から `onPlaybackChanged` 時の `requestPaint()` を撤去する
+  - プレイヘッド赤縦線を独立した軽量 `Rectangle`（`PlayheadOverlay.qml`＋`TimelineRuler.qml`）へ分離する
+- [x] `audio_preview.py`（`AudioClickPreviewPlayer`）の `positionChanged` 発火頻度を適切に間引き（約 35ms 間隔・有意変化時のみ通知）、UI スレッドへの負荷を抑制する
+- [ ] 4K 最大化状態（または高解像度オフスクリーン描画負荷テスト）での再生フレームレート・音飛びゼロおよび `./scripts/lint.sh --check` 通過を確認する（`./scripts/lint.sh --check`・4K サイズ 200 回シーク負荷テスト通過済み、実機 4K ディスプレイ目視確認待ち）
+
+---
+
+## フェーズ 21：起動即表示＋非同期状態復元＆ロード中インジケータの実装
+> 実現性：高。ウィンドウ表示前に同期実行していた音声読込・大容量 JSON ロードを `Main.qml` 表示後の非同期ワーカーへ移し、1 秒未満でのウィンドウ表示と明示的なロード状態表示を実現する。
+
+- [ ] `app.py` および各ブリッジ（`ChordAnalysisBridge`, `TempoAnalysisBridge`, `HandSplitBridge`, `MelodyBassBridge`, `VelocityApplyBridge` 等）の起動時復元を 2 段階（軽量同期初期化＋重い音声/JSON 復元の遅延非同期ロード）へリファクタリングする
+  - `Main.qml` 表示直後に `QTimer.singleShot(0, ...)` ＋ ワーカースレッドで前回復元・トラック一覧取得を実行し、完了順に UI へ反映する
+- [ ] `Main.qml` に起動・復元中のステータスオーバーレイ／バナー（`BusyIndicator`＋「前回の作業状態を復元中...」メッセージ）を追加し、起動直後から操作可能状態への遷移を視覚化する
+- [ ] 起動時間計測・非同期復元中の UI 無応答ゼロ検証および `./scripts/lint.sh --check` 通過を確認する
+
+---
+
+## フェーズ 22：リアルピアノ試聴音源（SF2 / macOS DLS / ベロシティ連動シンセ）対応
+> 実現性：高。macOS 標準の `gs_instruments.dls`（AudioToolbox / CoreAudio）または任意配置 `.sf2`（`FluidSynth`）での高品質レンダリングと、フォールバック用のベロシティ連動マルチ倍音シンセを `midi_utils.py` に統合する。
+
+- [ ] `scripts/common/midi_utils.py` の `render_midi_file_to_wav` を拡張する
+  - ユーザー配置のピアノ `.sf2`（`SoundFont` + `FluidSynth`）または macOS 標準 DLS 音源（`gs_instruments.dls` 等）を用いたピアノ WAV レンダリング経路を実装する（利用不可時は自動フォールバック）
+  - フォールバック用の Python シンセを強化し、ベロシティに応じた高次倍音フィルタ（弱打は丸く、強打は明るく鋭いハンマーアタック）・音域別減衰・簡易ステレオ/ルーム共鳴を導入して抑揚差を聴き分けやすくする
+- [ ] `VelocityApplyView` / `ArrangeGeneratorView` / `MelodyBassView` / `HandSplitView` 等の試聴合成が共通経路経由でリアルピアノ音になること、および既存の冒頭無音保持（`trim_leading_silence_sec=None`）が維持されることをテストする
+- [ ] `./scripts/lint.sh --check` 通過と試聴音質の実耳確認を行う
+
+---
+
+## フェーズ 23：MusicXML / 楽譜エクスポート画面（`musicxml_export`）の実装
 > 要件定義 第 2.2.1 節対応。制作フローの最終成果物として、確定済みテンポ・拍子・調・コード・左右手 MIDI から譜面ソフト（MuseScore / Dorico 等）互換の MusicXML を書き出す。
 
 - [ ] 譜面生成ライブラリ選定および MusicXML エクスポータ（`musicxml_exporter.py`）を実装する
@@ -273,7 +304,7 @@
 
 ---
 
-## フェーズ 21：操作ログ・検索ワード統計ビューア（`log_analytics`）の実装
+## フェーズ 24：操作ログ・検索ワード統計ビューア（`log_analytics`）の実装
 > 要件定義 第 2.2.1 節および 第 2.5 節対応。定期的な UI・検索タグ見直しをアプリ内で即座に集計・確認できるようにする。
 
 - [ ] `scripts/common/session_logger.py` の集計機能を拡張する（専用パーサーを別実装せず共通基盤へ一元化）

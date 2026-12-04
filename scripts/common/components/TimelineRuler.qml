@@ -4,6 +4,8 @@ import QtQuick
 Canvas {
     id: rulerCanvas
 
+    renderTarget: Canvas.Image
+
     property var beatTimes: []
     property int beatsPerBar: 4
     property real durationSec: 0.0
@@ -31,7 +33,6 @@ Canvas {
     onBeatTimesChanged: requestPaint()
     onBeatsPerBarChanged: requestPaint()
     onDurationSecChanged: requestPaint()
-    onPlayheadSecChanged: requestPaint()
     onWidthChanged: requestPaint()
     onZoomFactorChanged: requestPaint()
 
@@ -39,6 +40,9 @@ Canvas {
         const ctx = getContext("2d");
         const w = rulerCanvas.width;
         const h = rulerCanvas.height;
+        if (w <= 0 || h <= 0) {
+            return;
+        }
         ctx.clearRect(0, 0, w, h);
 
         ctx.fillStyle = "#2b2b32";
@@ -125,16 +129,20 @@ Canvas {
                     ctx.fillText(m + ":" + sec, x + 3, 14);
                 }
             }
-
-            const px = (rulerCanvas.playheadSec / rulerCanvas.durationSec) * w;
-            ctx.fillStyle = "#ff4d4f";
-            ctx.beginPath();
-            ctx.moveTo(px - 5, 0);
-            ctx.lineTo(px + 5, 0);
-            ctx.lineTo(px, 10);
-            ctx.closePath();
-            ctx.fill();
         }
+    }
+
+    Rectangle {
+        id: rulerPlayheadCap
+
+        color: "#ff4d4f"
+        height: 8
+        radius: 2
+        visible: rulerCanvas.durationSec > 0
+        width: 8
+        x: rulerCanvas.durationSec > 0 ? Math.max(0, Math.min(rulerCanvas.width - rulerPlayheadCap.width, (rulerCanvas.playheadSec / rulerCanvas.durationSec) * rulerCanvas.width - rulerPlayheadCap.width / 2)) : 0
+        y: 0
+        z: 5
     }
 
     MouseArea {

@@ -26,6 +26,7 @@ ApplicationWindow {
     required property var syncBridge
     required property var tempoBridge
     required property var transcribeBridge
+    required property var velocityBridge
 
     function selectMenu(menuId) {
         const stackMap = {
@@ -39,7 +40,8 @@ ApplicationWindow {
             "chord": 7,
             "dataset": 8,
             "arrange_gen": 9,
-            "melody_bass": 10
+            "melody_bass": 10,
+            "velocity_apply": 11
         };
         const items = window.bridge.menuItems || [];
         let found = null;
@@ -62,7 +64,7 @@ ApplicationWindow {
         if (stackMap[menuId] !== undefined) {
             window.activeStackIndex = stackMap[menuId];
         } else {
-            window.activeStackIndex = 11;
+            window.activeStackIndex = 12;
         }
         if (menuId === "tempo") {
             window.tempoBridge.refreshTracks();
@@ -82,6 +84,8 @@ ApplicationWindow {
             window.arrangeBridge.refreshSessionAndPresets();
         } else if (menuId === "melody_bass") {
             window.melodyBassBridge.refreshTracks();
+        } else if (menuId === "velocity_apply") {
+            window.velocityBridge.refreshTracks();
         }
     }
 
@@ -586,6 +590,10 @@ ApplicationWindow {
 
                     MelodyBassView {
                         melodyBassBridge: window.melodyBassBridge
+                    }
+
+                    VelocityApplyView {
+                        velocityBridge: window.velocityBridge
                     }
 
                     PlaceholderView {

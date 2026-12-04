@@ -262,7 +262,7 @@ ColumnLayout {
                     id: timelineCol
 
                     height: Math.max(200, pianoScroll.height - 16)
-                    width: Math.max(pianoScroll.availableWidth, pianoScroll.availableWidth * root.melodyBassBridge.zoom)
+                    width: Math.min(32000, Math.max(100, pianoScroll.width, pianoScroll.width * (root.melodyBassBridge ? root.melodyBassBridge.zoom : 1.0)))
                     onWidthChanged: pianoScroll.syncContentWidth()
 
                     TimelineRuler {
@@ -286,14 +286,11 @@ ColumnLayout {
                         property int totalBeats: Math.max(16, Math.ceil(root.melodyBassBridge.totalTicks / 960.0))
 
                         height: Math.max(170, timelineCol.height - mbRuler.height)
+                        renderTarget: Canvas.Image
                         width: timelineCol.width
 
                         Connections {
                             function onParamsChanged() {
-                                pianoCanvas.requestPaint();
-                            }
-
-                            function onPlaybackChanged() {
                                 pianoCanvas.requestPaint();
                             }
 
@@ -308,6 +305,9 @@ ColumnLayout {
                         onWidthChanged: requestPaint()
 
                         onPaint: {
+                            if (width <= 0 || height <= 0) {
+                                return;
+                            }
                             var ctx = getContext("2d");
                             ctx.clearRect(0, 0, width, height);
                             ctx.fillStyle = "#18181b";
@@ -394,16 +394,11 @@ ColumnLayout {
                                     ctx.strokeRect(nx, ny, nw, nh);
                                 }
                             }
+                        }
 
-                            if (root.melodyBassBridge.durationSec > 0) {
-                                var phx = (root.melodyBassBridge.playheadSec / root.melodyBassBridge.durationSec) * width;
-                                ctx.strokeStyle = "#ff4d4f";
-                                ctx.lineWidth = 1.5;
-                                ctx.beginPath();
-                                ctx.moveTo(phx, 0);
-                                ctx.lineTo(phx, height);
-                                ctx.stroke();
-                            }
+                        PlayheadOverlay {
+                            durationSec: root.melodyBassBridge.durationSec
+                            playheadSec: root.melodyBassBridge.playheadSec
                         }
 
                         MouseArea {

@@ -259,11 +259,15 @@ Item {
                             id: gridCanvas
                             anchors.fill: parent
                             anchors.margins: 6
+                            renderTarget: Canvas.Image
 
                             Component.onCompleted: requestPaint()
                             onWidthChanged: requestPaint()
 
                             onPaint: {
+                                if (width <= 0 || height <= 0) {
+                                    return;
+                                }
                                 const ctx = getContext("2d");
                                 ctx.clearRect(0, 0, width, height);
 
