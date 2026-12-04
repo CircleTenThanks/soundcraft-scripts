@@ -99,6 +99,15 @@ ApplicationWindow {
     Component.onCompleted: {
         const savedId = String(window.bridge.activeMenuId || "import");
         window.selectMenu(savedId);
+        startupRestoreTimer.start();
+    }
+
+    Timer {
+        id: startupRestoreTimer
+
+        interval: 10
+        repeat: false
+        onTriggered: window.bridge.startStartupRestore()
     }
 
     ColumnLayout {
@@ -168,6 +177,58 @@ ApplicationWindow {
                 font.pixelSize: 11
                 opacity: 0.72
                 text: window.currentMenuDesc
+            }
+        }
+
+        Rectangle {
+            id: startupBanner
+
+            Layout.fillWidth: true
+            border.color: "#334155"
+            border.width: 1
+            color: "#1e293b"
+            implicitHeight: 34
+            radius: 4
+            visible: window.bridge.startupRestoring
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 8
+
+                BusyIndicator {
+                    implicitHeight: 18
+                    implicitWidth: 18
+                    running: window.bridge.startupRestoring
+                }
+
+                Label {
+                    color: "#e2e8f0"
+                    font.bold: true
+                    font.pixelSize: 12
+                    text: window.bridge.startupStatusMessage
+                }
+
+                ProgressBar {
+                    Layout.fillWidth: true
+                    from: 0.0
+                    to: 1.0
+                    value: window.bridge.startupProgress
+
+                    Behavior on value {
+                        NumberAnimation {
+                            duration: 160
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+                }
+
+                Label {
+                    color: "#94a3b8"
+                    font.pixelSize: 11
+                    text: Math.round(window.bridge.startupProgress * 100) + "%"
+                }
             }
         }
 

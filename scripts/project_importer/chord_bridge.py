@@ -85,6 +85,8 @@ class ChordAnalysisBridge(QObject):
     _tracksLoaded = Signal(list)
     _analysisDone = Signal(object, str)
     _taskFinished = Signal()
+    _deferredRestoreReady = Signal(object, object)
+    _deferredRestoreFinished = Signal()
 
     def __init__(
         self,
@@ -149,38 +151,106 @@ class ChordAnalysisBridge(QObject):
 
         self._chord_player = ChordPreviewPlayer(self)
 
-        autosave_raw = str(saved.get("autosave_json_path", "")).strip()
-        if autosave_raw:
-            try:
-                if Path(autosave_raw).is_file():
-                    res = ChordAnalysisResult.load_json(autosave_raw)
-                    self._result = res
-                    if res.segments:
-                        if not (0 <= self._selected_segment_index < len(res.segments)):
-                            self._selected_segment_index = 0
-                        self._sync_editor_from_chord(
-                            res.segments[self._selected_segment_index].chord
-                        )
-                    else:
-                        self._selected_segment_index = -1
-                    if res.audio_path and Path(res.audio_path).is_file():
-                        self._audio_player.load_audio(res.audio_path, res.beat_times)
-                        self._rebuild_chord_overlay()
-            except Exception:
-                self._result = None
-                self._selected_segment_index = -1
-
+        self._pending_autosave_path = str(saved.get("autosave_json_path", "")).strip()
+        self._deferred_done_cb: Any = None
         self._restoring = False
 
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._taskFinished.connect(self._on_task_finished)
+        self._deferredRestoreReady.connect(self._on_deferred_restore_ready)
+        self._deferredRestoreFinished.connect(self._on_deferred_restore_finished)
         self.analysisChanged.connect(self._save_state)
         self.segmentsChanged.connect(self._save_state)
         self.selectionChanged.connect(self._save_state)
         self.assistantTabChanged.connect(self._save_state)
         self.splitModeChanged.connect(self._save_state)
         self.selectedAudioTrackChanged.connect(self._save_state)
+
+    def restoreDeferredState(self, on_done: Any = None, on_progress: Any = None) -> None:
+        """起動表示後に大容量 autosave JSON・音声・和音オーバーレイをバックグラウンドで復元する。"""
+        self._deferred_done_cb = on_done
+        autosave_raw = self._pending_autosave_path
+        if not autosave_raw:
+            self._on_deferred_restore_finished()
+            return
+
+        def worker() -> None:
+            try:
+                if not Path(autosave_raw).is_file():
+                    return
+                if callable(on_progress):
+                    on_progress(0.05, "コード解析 JSON を読み込み中...")
+                res = ChordAnalysisResult.load_json(autosave_raw)
+                audio_payload: tuple[int, Any, Any, Any] | None = None
+                if res.audio_path and Path(res.audio_path).is_file():
+
+                    def on_audio_stage(frac: float) -> None:
+                        if callable(on_progress):
+                            msg = (
+                                "コード試聴用の音声をデコード中..."
+                                if frac < 0.7
+                                else "コード試聴用のクリック波形を生成中..."
+                            )
+                            on_progress(0.15 + frac * 0.35, msg)
+
+                    sr, music, click = AudioClickPreviewPlayer.prepare_audio_buffers(
+                        res.audio_path, res.beat_times, on_stage=on_audio_stage
+                    )
+                    events = [
+                        (seg.start_sec, seg.end_sec, chord_name_to_midi_pitches(seg.chord))
+                        for seg in res.segments
+                    ]
+
+                    def on_overlay_stage(frac: float) -> None:
+                        if callable(on_progress):
+                            on_progress(
+                                0.50 + frac * 0.48,
+                                f"和音オーバーレイを構築中 ({round(frac * 100)}%)...",
+                            )
+
+                    overlay = AudioClickPreviewPlayer.prepare_chord_overlay_buffer(
+                        len(music), sr, events, on_stage=on_overlay_stage
+                    )
+                    audio_payload = (sr, music, click, overlay)
+                self._deferredRestoreReady.emit(res, audio_payload)
+            except Exception:
+                pass
+            finally:
+                self._deferredRestoreFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(object, object)
+    def _on_deferred_restore_ready(self, res: Any, audio_payload: Any) -> None:
+        self._restoring = True
+        try:
+            self._result = res
+            if res.segments:
+                if not (0 <= self._selected_segment_index < len(res.segments)):
+                    self._selected_segment_index = 0
+                self._sync_editor_from_chord(res.segments[self._selected_segment_index].chord)
+            else:
+                self._selected_segment_index = -1
+            if audio_payload is not None:
+                sr, music, click, overlay = audio_payload
+                self._audio_player.apply_preloaded_audio(sr, music, click)
+                self._audio_player.apply_preloaded_overlay(overlay)
+                self._audio_player.set_overlay_enabled(
+                    self._play_with_chords, self._chord_overlay_volume
+                )
+        finally:
+            self._restoring = False
+        self.analysisChanged.emit()
+        self.segmentsChanged.emit()
+        self.selectionChanged.emit()
+
+    @Slot()
+    def _on_deferred_restore_finished(self) -> None:
+        cb = self._deferred_done_cb
+        self._deferred_done_cb = None
+        if callable(cb):
+            cb()
 
     def _save_state(self) -> None:
         if getattr(self, "_restoring", False):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -67,20 +68,65 @@ class AudioClickPreviewPlayer(QObject):
         """現在再生中かどうかを返す。"""
         return self._playing
 
-    def load_audio(self, audio_path: str | Path, beat_times: list[float]) -> None:
-        """FLAC 等の音声ファイルを読み込み、拍位置に合わせてクリック音を生成する。"""
+    @staticmethod
+    def prepare_audio_buffers(
+        audio_path: str | Path,
+        beat_times: list[float],
+        on_stage: Any = None,
+    ) -> tuple[int, np.ndarray, np.ndarray]:
+        """音声ファイルのデコードとクリック波形生成をスレッドセーフに事前実行する。"""
+        if callable(on_stage):
+            on_stage(0.05)
+        resolved = str(Path(audio_path).expanduser().resolve())
+        with sf.SoundFile(resolved) as f:
+            sr = int(f.samplerate)
+            total_frames = int(len(f))
+            if total_frames <= 0:
+                music = np.zeros(0, dtype=np.float32)
+            else:
+                chunk_frames = max(65536, total_frames // 8)
+                chunks: list[np.ndarray] = []
+                read_frames = 0
+                while True:
+                    block = f.read(frames=chunk_frames, dtype="float32", always_2d=True)
+                    if len(block) == 0:
+                        break
+                    chunks.append(block)
+                    read_frames += len(block)
+                    if callable(on_stage):
+                        on_stage(0.05 + 0.70 * min(1.0, read_frames / total_frames))
+                if chunks:
+                    data = np.concatenate(chunks, axis=0)
+                    music = (
+                        np.mean(data, axis=1).astype(np.float32)
+                        if data.shape[1] > 1
+                        else data[:, 0].astype(np.float32)
+                    )
+                else:
+                    music = np.zeros(0, dtype=np.float32)
+        if callable(on_stage):
+            on_stage(0.80)
+        click = _build_click_track(len(music), sr, beat_times)
+        if callable(on_stage):
+            on_stage(1.0)
+        return sr, music, click
+
+    def apply_preloaded_audio(self, sample_rate: int, music: np.ndarray, click: np.ndarray) -> None:
+        """事前デコード済みの音声・クリック波形をプレイヤーへ適用する。"""
         self.stop()
-        data, sr = sf.read(str(Path(audio_path).expanduser().resolve()), dtype="float32")
-        if data.ndim > 1:
-            data = np.mean(data, axis=1)
-        self._sample_rate = int(sr)
-        self._music = data.astype(np.float32)
-        self._click = _build_click_track(len(self._music), self._sample_rate, beat_times)
+        self._sample_rate = int(sample_rate)
+        self._music = music
+        self._click = click
         self._cursor = 0
         self._last_emitted_sec = -1.0
         if self._sink is not None:
             self._sink.deleteLater()
             self._sink = None
+
+    def load_audio(self, audio_path: str | Path, beat_times: list[float]) -> None:
+        """FLAC 等の音声ファイルを読み込み、拍位置に合わせてクリック音を生成する。"""
+        sr, music, click = self.prepare_audio_buffers(audio_path, beat_times)
+        self.apply_preloaded_audio(sr, music, click)
 
     def update_beats(self, beat_times: list[float]) -> None:
         """拍位置調整後にクリック音トラックだけを再生成する。"""
@@ -98,24 +144,43 @@ class AudioClickPreviewPlayer(QObject):
         self._click_volume = max(0.0, min(1.0, volume))
         self._click_muted = muted
 
+    @staticmethod
+    def prepare_chord_overlay_buffer(
+        num_samples: int,
+        sample_rate: int,
+        events: list[tuple[float, float, list[int]]],
+        on_stage: Any = None,
+    ) -> np.ndarray:
+        """コード区間リストから和音オーバーレイ波形をスレッドセーフに構築する。"""
+        if num_samples <= 0 or sample_rate <= 0:
+            return np.zeros(0, dtype=np.float32)
+        overlay = np.zeros(num_samples, dtype=np.float32)
+        total = max(1, len(events))
+        report_step = max(1, total // 10)
+        for idx, (start_sec, end_sec, pitches) in enumerate(events):
+            if pitches and end_sec > start_sec:
+                s_idx = int(max(0.0, start_sec) * sample_rate)
+                e_idx = int(min(num_samples / float(sample_rate), end_sec) * sample_rate)
+                if e_idx > s_idx and s_idx < num_samples:
+                    dur = min(2.5, max(0.15, (e_idx - s_idx) / float(sample_rate)))
+                    wave = synthesize_piano_chord(
+                        pitches, duration_sec=dur, sample_rate=sample_rate
+                    )
+                    copy_len = min(len(wave), e_idx - s_idx, num_samples - s_idx)
+                    overlay[s_idx : s_idx + copy_len] += wave[:copy_len]
+            if callable(on_stage) and ((idx + 1) % report_step == 0 or idx + 1 == total):
+                on_stage((idx + 1) / total)
+        return np.clip(overlay, -1.0, 1.0)
+
+    def apply_preloaded_overlay(self, overlay: np.ndarray) -> None:
+        """事前構築済みの和音オーバーレイ波形を適用する。"""
+        self._overlay = overlay
+
     def set_chord_overlay(self, events: list[tuple[float, float, list[int]]]) -> None:
         """コード区間リストから同時再生用和音トラックを構築する。"""
-        if len(self._music) == 0:
-            self._overlay = np.zeros(0, dtype=np.float32)
-            return
-        overlay = np.zeros(len(self._music), dtype=np.float32)
-        for start_sec, end_sec, pitches in events:
-            if not pitches or end_sec <= start_sec:
-                continue
-            s_idx = int(max(0.0, start_sec) * self._sample_rate)
-            e_idx = int(min(len(overlay) / float(self._sample_rate), end_sec) * self._sample_rate)
-            if e_idx <= s_idx or s_idx >= len(overlay):
-                continue
-            dur = min(2.5, max(0.15, (e_idx - s_idx) / float(self._sample_rate)))
-            wave = synthesize_piano_chord(pitches, duration_sec=dur, sample_rate=self._sample_rate)
-            copy_len = min(len(wave), e_idx - s_idx, len(overlay) - s_idx)
-            overlay[s_idx : s_idx + copy_len] += wave[:copy_len]
-        self._overlay = np.clip(overlay, -1.0, 1.0)
+        self._overlay = self.prepare_chord_overlay_buffer(
+            len(self._music), self._sample_rate, events
+        )
 
     def set_overlay_enabled(self, enabled: bool, volume: float | None = None) -> None:
         """コードプレビュー音の同時再生 ON/OFF と音量を切り替える。"""

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
-import shutil
+import tarfile
 import threading
 import time
 from collections import Counter
@@ -31,12 +32,12 @@ def compress_old_logs(
     keep_recent_files: int = 10,
     exclude_paths: set[Path] | None = None,
 ) -> list[Path]:
-    """古い非圧縮ログファイル (.jsonl / .log) を .gz 形式へ自動圧縮する。"""
+    """古いログファイル群を 1 つの .tar.gz アーカイブへまとめて圧縮する。"""
     if not logs_dir.is_dir():
         return []
 
     excluded = {p.resolve() for p in (exclude_paths or set())}
-    candidates = sorted(
+    raw_candidates = sorted(
         (
             p
             for p in logs_dir.iterdir()
@@ -45,14 +46,36 @@ def compress_old_logs(
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    compressed: list[Path] = []
-    for old_path in candidates[keep_recent_files:]:
-        gz_path = old_path.with_name(f"{old_path.name}.gz")
-        with old_path.open("rb") as src, gzip.open(gz_path, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        old_path.unlink()
-        compressed.append(gz_path)
-    return compressed
+    old_raw = raw_candidates[keep_recent_files:]
+    legacy_gz = sorted(
+        p
+        for p in logs_dir.iterdir()
+        if p.is_file()
+        and (p.name.endswith(".jsonl.gz") or p.name.endswith(".log.gz"))
+        and p.resolve() not in excluded
+    )
+    targets = [*old_raw, *legacy_gz]
+    if not targets:
+        return []
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    archive_path = logs_dir / f"logs_archive_{stamp}.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for src_path in targets:
+            if src_path.name.endswith(".gz"):
+                member_name = src_path.name[:-3]
+                with gzip.open(src_path, "rb") as gz_in:
+                    payload = gz_in.read()
+                info = tarfile.TarInfo(name=member_name)
+                info.size = len(payload)
+                info.mtime = int(src_path.stat().st_mtime)
+                tf.addfile(info, io.BytesIO(payload))
+            else:
+                tf.add(src_path, arcname=src_path.name)
+
+    for src_path in targets:
+        src_path.unlink()
+    return [archive_path]
 
 
 class SessionLogger:
@@ -86,7 +109,10 @@ class SessionLogger:
             "INFO", f"セッション開始: ops={self.ops_path.name}, exec={self.exec_path.name}"
         )
         if compressed:
-            self.log_exec("INFO", f"古いログ {len(compressed)} 件を .gz 圧縮しました。")
+            self.log_exec(
+                "INFO",
+                f"古いログをアーカイブ {compressed[0].name} へまとめました。",
+            )
 
     def log_ui_action(
         self,
@@ -180,8 +206,31 @@ class _TimedExecBlock:
             self._logger.log_exec("INFO", f"完了: {self._label}", elapsed_ms=elapsed_ms)
 
 
+def _consume_log_lines(
+    name: str,
+    lines: Any,
+    ui_counts: Counter[str],
+    errors: list[str],
+) -> None:
+    if name.endswith(".jsonl") or name.endswith(".jsonl.gz"):
+        for line in lines:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                rec = json.loads(text)
+                key = f"{rec.get('tab', '?')}:{rec.get('control', '?')}"
+                ui_counts[key] += 1
+            except json.JSONDecodeError:
+                continue
+    elif name.endswith(".log") or name.endswith(".log.gz"):
+        for line in lines:
+            if "[ERROR]" in line:
+                errors.append(line.strip())
+
+
 def summarize_ui_usage(logs_dir: Path | None = None) -> dict[str, Any]:
-    """蓄積された操作ログ・実行ログ (.gz 含む) を集計し、UI 見直し用の統計を返す。"""
+    """蓄積された操作ログ・実行ログ (.gz / .tar.gz 含む) を集計し、UI 見直し用の統計を返す。"""
     target_dir = (logs_dir or DEFAULT_LOGS_DIR).resolve()
     if not target_dir.is_dir():
         return {"ui_counts": {}, "error_count": 0, "errors": []}
@@ -193,25 +242,20 @@ def summarize_ui_usage(logs_dir: Path | None = None) -> dict[str, Any]:
         if not path.is_file():
             continue
         name = path.name
-        if name.endswith(".jsonl") or name.endswith(".jsonl.gz"):
+        if name.endswith(".tar.gz"):
+            with tarfile.open(path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    with io.TextIOWrapper(extracted, encoding="utf-8") as fh:
+                        _consume_log_lines(member.name, fh, ui_counts, errors)
+        elif name.endswith((".jsonl", ".jsonl.gz", ".log", ".log.gz")):
             opener = gzip.open if name.endswith(".gz") else open
             with opener(path, "rt", encoding="utf-8") as fh:  # type: ignore[call-overload]
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                        key = f"{rec.get('tab', '?')}:{rec.get('control', '?')}"
-                        ui_counts[key] += 1
-                    except json.JSONDecodeError:
-                        continue
-        elif name.endswith(".log") or name.endswith(".log.gz"):
-            opener = gzip.open if name.endswith(".gz") else open
-            with opener(path, "rt", encoding="utf-8") as fh:  # type: ignore[call-overload]
-                for line in fh:
-                    if "[ERROR]" in line:
-                        errors.append(line.strip())
+                _consume_log_lines(name, fh, ui_counts, errors)
 
     return {
         "ui_counts": dict(ui_counts.most_common()),

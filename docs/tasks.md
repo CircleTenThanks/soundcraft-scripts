@@ -274,10 +274,10 @@
 ## フェーズ 21：起動即表示＋非同期状態復元＆ロード中インジケータの実装
 > 実現性：高。ウィンドウ表示前に同期実行していた音声読込・大容量 JSON ロードを `Main.qml` 表示後の非同期ワーカーへ移し、1 秒未満でのウィンドウ表示と明示的なロード状態表示を実現する。
 
-- [ ] `app.py` および各ブリッジ（`ChordAnalysisBridge`, `TempoAnalysisBridge`, `HandSplitBridge`, `MelodyBassBridge`, `VelocityApplyBridge` 等）の起動時復元を 2 段階（軽量同期初期化＋重い音声/JSON 復元の遅延非同期ロード）へリファクタリングする
+- [x] `app.py` および各ブリッジ（`ChordAnalysisBridge`, `TempoAnalysisBridge`, `HandSplitBridge`, `MelodyBassBridge`, `VelocityApplyBridge` 等）の起動時復元を 2 段階（軽量同期初期化＋重い音声/JSON 復元の遅延非同期ロード）へリファクタリングする
   - `Main.qml` 表示直後に `QTimer.singleShot(0, ...)` ＋ ワーカースレッドで前回復元・トラック一覧取得を実行し、完了順に UI へ反映する
-- [ ] `Main.qml` に起動・復元中のステータスオーバーレイ／バナー（`BusyIndicator`＋「前回の作業状態を復元中...」メッセージ）を追加し、起動直後から操作可能状態への遷移を視覚化する
-- [ ] 起動時間計測・非同期復元中の UI 無応答ゼロ検証および `./scripts/lint.sh --check` 通過を確認する
+- [x] `Main.qml` に起動・復元中のステータスオーバーレイ／バナー（`BusyIndicator`＋「前回の作業状態を復元中...」メッセージ）を追加し、起動直後から操作可能状態への遷移を視覚化する
+- [x] 起動時間計測・非同期復元中の UI 無応答ゼロ検証および `./scripts/lint.sh --check` 通過を確認する
 
 ---
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
 from pathlib import Path
 from typing import Any
@@ -40,6 +39,8 @@ class TempoAnalysisBridge(QObject):
     _tracksLoaded = Signal(list)
     _analysisDone = Signal(object, str)
     _applyFinished = Signal()
+    _deferredAudioReady = Signal(int, object, object)
+    _deferredRestoreFinished = Signal()
 
     def __init__(
         self,
@@ -117,16 +118,14 @@ class TempoAnalysisBridge(QObject):
         self._player.set_music_volume(self._music_volume, self._music_muted)
         self._player.set_click_volume(self._click_volume, self._click_muted)
 
-        if self._audio_path and self._beat_times:
-            with contextlib.suppress(Exception):
-                if Path(self._audio_path).is_file():
-                    self._player.load_audio(self._audio_path, self._beat_times)
-
         self._restoring = False
+        self._deferred_done_cb: Any = None
 
         self._tracksLoaded.connect(self._on_tracks_loaded)
         self._analysisDone.connect(self._on_analysis_done)
         self._applyFinished.connect(self._on_apply_finished)
+        self._deferredAudioReady.connect(self._on_deferred_audio_ready)
+        self._deferredRestoreFinished.connect(self._on_deferred_restore_finished)
         self.analysisChanged.connect(self._save_state)
         self.markersChanged.connect(self._save_state)
         self.selectedMarkerChanged.connect(self._save_state)
@@ -170,6 +169,51 @@ class TempoAnalysisBridge(QObject):
                 "click_muted": self._click_muted,
             },
         )
+
+    def restoreDeferredState(self, on_done: Any = None, on_progress: Any = None) -> None:
+        """起動表示後に重い音声デコードとクリック波形生成をバックグラウンドで復元する。"""
+        self._deferred_done_cb = on_done
+        audio_path = self._audio_path
+        beat_times = list(self._beat_times)
+        if not (audio_path and beat_times):
+            self._on_deferred_restore_finished()
+            return
+
+        def worker() -> None:
+            try:
+                if Path(audio_path).is_file():
+
+                    def on_stage(frac: float) -> None:
+                        if callable(on_progress):
+                            pct = round(min(1.0, frac / 0.75) * 100)
+                            msg = (
+                                f"テンポ解析の音声をデコード中 ({pct}%)..."
+                                if frac < 0.78
+                                else "テンポクリック波形を生成中..."
+                            )
+                            on_progress(frac * 0.95, msg)
+
+                    sr, music, click = AudioClickPreviewPlayer.prepare_audio_buffers(
+                        audio_path, beat_times, on_stage=on_stage
+                    )
+                    self._deferredAudioReady.emit(sr, music, click)
+            except Exception:
+                pass
+            finally:
+                self._deferredRestoreFinished.emit()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int, object, object)
+    def _on_deferred_audio_ready(self, sr: int, music: Any, click: Any) -> None:
+        self._player.apply_preloaded_audio(sr, music, click)
+
+    @Slot()
+    def _on_deferred_restore_finished(self) -> None:
+        cb = self._deferred_done_cb
+        self._deferred_done_cb = None
+        if callable(cb):
+            cb()
 
     @Slot(list)
     def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:

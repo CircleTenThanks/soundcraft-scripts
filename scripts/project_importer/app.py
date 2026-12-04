@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -406,10 +407,14 @@ class ProjectImporterBridge(QObject):
     activeMenuChanged = Signal()
     busyChanged = Signal()
     logTextChanged = Signal()
+    startupRestoringChanged = Signal()
+    startupStatusChanged = Signal()
 
     _logAppended = Signal(str)
     _taskFinished = Signal()
     _instrumentsLoaded = Signal(list, list)
+    _mediaItemsRestored = Signal(list)
+    _startupSubProgress = Signal(int, float, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -434,22 +439,41 @@ class ProjectImporterBridge(QObject):
         self._log_text = ""
         self._session_logger = SessionLogger()
 
-        self._restore_media_items(saved.get("media_items", []))
+        self._pending_raw_media_items: Any = saved.get("media_items", [])
+        self._startup_restoring = True
+        self._startup_status_message = "前回の作業状態を復元中..."
+        self._startup_progress = 0.0
+        self._startup_tasks: list[tuple[str, Any]] = []
+        self._startup_completed_count = 0
+        self._startup_task_progress: list[float] = []
+        self._startup_task_weights: list[float] = []
+        self._startup_task_active: list[bool] = []
+        self._startup_task_messages: list[str] = []
+        self._startup_t0 = 0.0
+        self._startup_started = False
+        self._media_restore_done_cb: Any = None
 
         self._logAppended.connect(self._on_log_appended)
         self._taskFinished.connect(self._on_task_finished)
         self._instrumentsLoaded.connect(self._on_instruments_loaded)
+        self._mediaItemsRestored.connect(self._on_media_items_restored)
+        self._startupSubProgress.connect(self._on_startup_sub_progress)
 
-    def _restore_media_items(self, raw_items: Any) -> None:
+    def _build_restored_media_items(
+        self, raw_items: Any, on_progress: Any = None
+    ) -> list[dict[str, Any]]:
         if not isinstance(raw_items, list) or not raw_items:
-            return
+            return []
         restored: list[dict[str, Any]] = []
-        for entry in raw_items:
+        total = max(1, len(raw_items))
+        for idx, entry in enumerate(raw_items):
             if not isinstance(entry, dict):
                 continue
             path_str = str(entry.get("path", "")).strip()
             if not path_str:
                 continue
+            if callable(on_progress):
+                on_progress((idx + 0.2) / total, f"素材メタ情報を復元中 ({idx + 1}/{total})...")
             item = self._build_media_item(path_str)
             saved_names = entry.get("track_names", [])
             if isinstance(saved_names, list):
@@ -457,8 +481,182 @@ class ProjectImporterBridge(QObject):
                     if ti < len(saved_names) and str(saved_names[ti]).strip():
                         t_info["editedName"] = str(saved_names[ti]).strip()
             restored.append(item)
+            if callable(on_progress):
+                on_progress((idx + 1.0) / total, f"素材メタ情報を復元中 ({idx + 1}/{total})...")
+        return restored
+
+    def _restore_media_items(self, raw_items: Any) -> None:
+        restored = self._build_restored_media_items(raw_items)
         if restored:
             self._media_items = restored
+
+    @Slot(list)
+    def _on_media_items_restored(self, restored: list[dict[str, Any]]) -> None:
+        if restored:
+            self._media_items = restored
+            self.mediaItemsChanged.emit()
+            self.flacPathChanged.emit()
+        cb = self._media_restore_done_cb
+        self._media_restore_done_cb = None
+        if callable(cb):
+            cb()
+
+    def restoreMediaItemsAsync(self, on_done: Any = None, on_progress: Any = None) -> None:
+        """起動表示後に前回素材一覧のメタ情報解析をバックグラウンドで復元する。"""
+        self._media_restore_done_cb = on_done
+        raw_items = self._pending_raw_media_items
+        if not isinstance(raw_items, list) or not raw_items:
+            self._on_media_items_restored([])
+            return
+
+        def worker() -> None:
+            try:
+                restored = self._build_restored_media_items(raw_items, on_progress=on_progress)
+            except Exception:
+                restored = []
+            self._mediaItemsRestored.emit(restored)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int, float, str)
+    def _on_startup_sub_progress(self, task_idx: int, fraction: float, message: str) -> None:
+        if not self._startup_restoring:
+            return
+        if 0 <= task_idx < len(self._startup_task_progress):
+            clamped = max(0.0, min(1.0, float(fraction)))
+            if clamped > self._startup_task_progress[task_idx]:
+                self._startup_task_progress[task_idx] = clamped
+            if message:
+                self._startup_task_messages[task_idx] = message
+        total_w = max(0.001, sum(self._startup_task_weights))
+        overall = min(
+            1.0,
+            sum(
+                p * w
+                for p, w in zip(
+                    self._startup_task_progress, self._startup_task_weights, strict=False
+                )
+            )
+            / total_w,
+        )
+        if overall > self._startup_progress:
+            self._startup_progress = overall
+        if message:
+            self._startup_status_message = message
+        elapsed_ms = int((time.perf_counter() - self._startup_t0) * 1000)
+        self._session_logger.log_exec(
+            "INFO",
+            f"[StartupRestore] +{elapsed_ms}ms task={task_idx} frac={fraction:.2f} "
+            f"overall={overall * 100:.1f}% msg={self._startup_status_message}",
+        )
+        self.startupStatusChanged.emit()
+
+    def registerStartupTasks(self, tasks: list[tuple[str, Any]]) -> None:
+        """GUI 表示後に実行する非同期復元タスク（表示文言, 起動関数）を登録する。"""
+        self._startup_tasks = list(tasks)
+
+    @Property(bool, notify=startupRestoringChanged)
+    def startupRestoring(self) -> bool:
+        """起動直後の非同期状態復元が進行中かどうかを返す。"""
+        return self._startup_restoring
+
+    @Property(str, notify=startupStatusChanged)
+    def startupStatusMessage(self) -> str:
+        """起動・状態復元中のステータス表示文言を返す。"""
+        return self._startup_status_message
+
+    @Property(float, notify=startupStatusChanged)
+    def startupProgress(self) -> float:
+        """起動・状態復元の進捗率（0.0〜1.0）を返す。"""
+        return self._startup_progress
+
+    @Slot()
+    def startStartupRestore(self) -> None:
+        """GUI 表示直後に登録済みタスクと音源一覧取得を非同期実行する。"""
+        if self._startup_started:
+            return
+        self._startup_started = True
+        tasks: list[tuple[str, Any]] = [
+            ("素材一覧を復元中...", self.restoreMediaItemsAsync),
+            *self._startup_tasks,
+        ]
+        default_weights = [0.10, 0.50, 0.40]
+        self._startup_completed_count = 0
+        self._startup_task_progress = [0.0] * len(tasks)
+        self._startup_task_weights = [
+            default_weights[i] if i < len(default_weights) else 0.25 for i in range(len(tasks))
+        ]
+        self._startup_task_active = [True] * len(tasks)
+        self._startup_task_messages = [label for label, _ in tasks]
+        self._startup_t0 = time.perf_counter()
+        task_labels = [label for label, _ in tasks]
+        self._session_logger.log_exec(
+            "INFO",
+            f"[StartupRestore] start tasks={task_labels} weights={self._startup_task_weights}",
+        )
+        total_w = max(0.001, sum(self._startup_task_weights))
+        self._startup_restoring = True
+        self._startup_progress = 0.0
+        self._startup_status_message = "前回の作業状態を復元中..."
+        self.startupRestoringChanged.emit()
+        self.startupStatusChanged.emit()
+
+        for task_idx, (_label, runner) in enumerate(tasks):
+
+            def make_progress(idx: int) -> Any:
+                def _report(frac: float, msg: str = "") -> None:
+                    self._startupSubProgress.emit(idx, float(frac), msg)
+
+                return _report
+
+            def make_done(idx: int) -> Any:
+                def _done() -> None:
+                    if 0 <= idx < len(self._startup_task_progress):
+                        self._startup_task_progress[idx] = 1.0
+                        self._startup_task_active[idx] = False
+                    self._startup_completed_count += 1
+                    overall = min(
+                        1.0,
+                        sum(
+                            p * w
+                            for p, w in zip(
+                                self._startup_task_progress,
+                                self._startup_task_weights,
+                                strict=False,
+                            )
+                        )
+                        / total_w,
+                    )
+                    self._startup_progress = max(self._startup_progress, overall)
+                    elapsed_ms = int((time.perf_counter() - self._startup_t0) * 1000)
+                    self._session_logger.log_exec(
+                        "INFO",
+                        f"[StartupRestore] +{elapsed_ms}ms done task={idx} "
+                        f"overall={self._startup_progress * 100:.1f}%",
+                    )
+                    if self._startup_completed_count >= len(tasks):
+                        self._startup_progress = 1.0
+                        self._startup_restoring = False
+                        self._startup_status_message = "復元完了"
+                        self.startupStatusChanged.emit()
+                        self.startupRestoringChanged.emit()
+                        self.refreshInstruments()
+                    else:
+                        next_msg = next(
+                            (
+                                self._startup_task_messages[i]
+                                for i, active in enumerate(self._startup_task_active)
+                                if active and self._startup_task_messages[i]
+                            ),
+                            "",
+                        )
+                        if next_msg:
+                            self._startup_status_message = next_msg
+                        self.startupStatusChanged.emit()
+
+                return _done
+
+            runner(make_done(task_idx), on_progress=make_progress(task_idx))
 
     def _save_importer_state(self) -> None:
         inst_lbl = (
@@ -1046,7 +1244,12 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
-    bridge.refreshInstruments()
+    bridge.registerStartupTasks(
+        [
+            ("テンポ解析の音声波形を復元中...", tempo_bridge.restoreDeferredState),
+            ("コード解析結果を復元中...", chord_bridge.restoreDeferredState),
+        ]
+    )
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
         qml_path,
