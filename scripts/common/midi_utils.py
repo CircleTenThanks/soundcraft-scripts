@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -327,14 +331,210 @@ def scale_midi_tracks_via_smf(
     return created_tracks
 
 
+_MACOS_DLS_PATH = Path(
+    "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls"
+)
+
+
+def _find_piano_soundfont() -> Path | None:
+    """環境変数または work/・assets/ 配下からユーザー配置のピアノ .sf2 を探索する。"""
+    env_path = os.environ.get("SOUNDCRAFT_SF2_PATH", "").strip()
+    if env_path:
+        p = Path(env_path).expanduser()
+        if p.is_file():
+            return p.resolve()
+    for directory in (WORK_DIR / "soundfonts", WORK_DIR, PROJECT_ROOT / "assets"):
+        if directory.is_dir():
+            candidates = sorted(directory.glob("*.sf2"))
+            if candidates:
+                return candidates[0].resolve()
+    return None
+
+
+def _ensure_macos_dls_renderer() -> Path | None:
+    """macOS 用オフライン DLS/SF2 レンダラバイナリを準備してパスを返す。"""
+    if sys.platform != "darwin":
+        return None
+    bin_path = CACHE_DIR / "bin" / "midi_dls_render"
+    src_path = Path(__file__).resolve().parent / "midi_dls_render.swift"
+    if bin_path.is_file() and (
+        not src_path.is_file() or bin_path.stat().st_mtime >= src_path.stat().st_mtime
+    ):
+        return bin_path
+    swiftc = shutil.which("swiftc")
+    if not swiftc or not src_path.is_file():
+        return None
+    try:
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        modcache = Path(tempfile.gettempdir()) / "soundcraft_swift_modcache"
+        subprocess.run(
+            [
+                swiftc,
+                "-O",
+                "-module-cache-path",
+                str(modcache),
+                str(src_path),
+                "-o",
+                str(bin_path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        return bin_path if bin_path.is_file() else None
+    except Exception:
+        return None
+
+
+def _render_with_fluidsynth(
+    midi_path: Path,
+    sf2_path: Path,
+    out_wav: Path,
+    sample_rate: int,
+) -> bool:
+    """FluidSynth CLI を用いて .sf2 で MIDI を WAV へレンダリングする。"""
+    fs_bin = shutil.which("fluidsynth")
+    if not fs_bin:
+        return False
+    try:
+        subprocess.run(
+            [
+                fs_bin,
+                "-ni",
+                "-q",
+                "-g",
+                "0.8",
+                "-r",
+                str(int(sample_rate)),
+                "-F",
+                str(out_wav),
+                str(sf2_path),
+                str(midi_path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        return out_wav.is_file() and out_wav.stat().st_size > 44
+    except Exception:
+        return False
+
+
+def _render_with_macos_dls(
+    shifted_notes: list[tuple[float, float, int, int]],
+    total_sec: float,
+    out_wav: Path,
+    sample_rate: int,
+    soundbank_path: Path,
+) -> bool:
+    """macOS AVAudioUnitSampler (DLS/SF2) を用いてピアノ音をオフライン合成する。"""
+    renderer = _ensure_macos_dls_renderer()
+    if renderer is None or not soundbank_path.is_file():
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".tsv", encoding="utf-8", delete=False
+        ) as tmp:
+            tsv_path = Path(tmp.name)
+            for s_sec, e_sec, pitch, vel in shifted_notes:
+                tmp.write(f"{s_sec:.6f}\t{e_sec:.6f}\t{int(pitch)}\t{int(vel)}\n")
+        try:
+            subprocess.run(
+                [
+                    str(renderer),
+                    str(tsv_path),
+                    str(out_wav),
+                    f"{total_sec:.4f}",
+                    str(int(sample_rate)),
+                    str(soundbank_path),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+            return out_wav.is_file() and out_wav.stat().st_size > 44
+        finally:
+            with contextlib.suppress(OSError):
+                tsv_path.unlink()
+    except Exception:
+        return False
+
+
+def _render_notes_python_synth(
+    shifted_notes: list[tuple[float, float, int, int]],
+    total_samples: int,
+    sample_rate: int,
+) -> np.ndarray:
+    """ベロシティ連動倍音・音域別減衰・ステレオ共鳴付きのピアノシンセで波形を生成する。"""
+    stereo = np.zeros((total_samples, 2), dtype=np.float32)
+    att = max(1, int(0.004 * sample_rate))
+    rel = max(1, int(0.045 * sample_rate))
+
+    for s_sec, e_sec, pitch, vel in shifted_notes:
+        s_idx = max(0, int(round(s_sec * sample_rate)))
+        pitch_tail = 0.25 if pitch >= 72 else (0.45 if pitch >= 48 else 0.70)
+        e_idx = min(total_samples, max(s_idx + 1, int(round((e_sec + pitch_tail) * sample_rate))))
+        dur = e_idx - s_idx
+        t = np.arange(dur, dtype=np.float32) / float(sample_rate)
+
+        vel_norm = max(0.05, min(1.0, float(vel) / 127.0))
+        bright = vel_norm**1.35
+        freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+
+        # ピアノ弦の非調和性 (inharmonicity) とベロシティに応じた高次倍音ロールオフ
+        inharm = 0.00015 * (1.0 + max(0, pitch - 48) * 0.04)
+        max_harm = min(7, max(2, int(2 + bright * 5)))
+        wave = np.zeros(dur, dtype=np.float32)
+        for k in range(1, max_harm + 1):
+            k_freq = freq * k * float(np.sqrt(1.0 + inharm * (k * k)))
+            if k_freq >= sample_rate * 0.45:
+                break
+            harm_weight = (1.0 / (k ** (1.9 - 0.85 * bright))) * (
+                1.0 if k == 1 else (0.55 + 0.45 * bright)
+            )
+            wave += harm_weight * np.sin(2.0 * np.pi * k_freq * t)
+
+        # ハンマー打鍵アタック (強打ほど短く明瞭な打鍵ノイズ成分)
+        hammer_len = min(dur, max(1, int((0.006 - 0.002 * bright) * sample_rate)))
+        if hammer_len > 2 and bright > 0.2:
+            h_t = np.arange(hammer_len, dtype=np.float32) / float(sample_rate)
+            hammer = np.sin(2.0 * np.pi * min(4500.0, freq * 3.5) * h_t) * np.exp(-h_t * 320.0)
+            wave[:hammer_len] += (0.28 * bright) * hammer
+
+        # 音域に応じた減衰カーブ (低音は長く伸び、高音は速く減衰)
+        decay_rate = 1.4 + max(0.0, (pitch - 36) / 60.0) * 3.6
+        env = np.exp(-t * decay_rate).astype(np.float32)
+        if dur > att:
+            env[:att] *= np.linspace(0.0, 1.0, att, dtype=np.float32)
+        r_len = min(rel, dur)
+        env[-r_len:] *= np.linspace(1.0, 0.0, r_len, dtype=np.float32)
+
+        mono = (vel_norm**1.2 * 0.24) * env * wave
+        pan = max(0.25, min(0.75, 0.5 + ((pitch - 60) / 48.0) * 0.22))
+        stereo[s_idx:e_idx, 0] += mono * float(np.sqrt(1.0 - pan))
+        stereo[s_idx:e_idx, 1] += mono * float(np.sqrt(pan))
+
+    # 簡易ルーム共鳴 (17ms / 29ms の初期反射)
+    d1 = int(0.017 * sample_rate)
+    d2 = int(0.029 * sample_rate)
+    if total_samples > d2 + 16:
+        wet = np.zeros_like(stereo)
+        wet[d1:, 0] += stereo[:-d1, 1] * 0.14
+        wet[d2:, 1] += stereo[:-d2, 0] * 0.11
+        stereo = stereo + wet
+
+    return stereo
+
+
 def render_midi_file_to_wav(
     midi_path: str | Path,
     out_wav: str | Path,
     *,
     sample_rate: int = 44100,
     trim_leading_silence_sec: float | None = 0.25,
+    backend: str = "auto",
 ) -> tuple[Path, float]:
-    """SMF (.mid) を軽量ピアノシンセで WAV へ合成し、(出力パス, 秒数) を返す。"""
+    """SMF (.mid) をリアルピアノ音源（SF2 / macOS DLS / 高機能シンセ）で WAV へ合成する。"""
     src = Path(midi_path).expanduser().resolve()
     out = Path(out_wav).expanduser().resolve()
     mid = mido.MidiFile(str(src))
@@ -366,9 +566,9 @@ def render_midi_file_to_wav(
             notes.append((s_sec, s_sec + 0.35, int(pitch), vel))
 
     if not notes:
-        buf = np.zeros(sample_rate, dtype=np.float32)
+        buf = np.zeros((sample_rate, 2), dtype=np.float32)
         out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out), buf[:, np.newaxis], sample_rate, subtype="PCM_24")
+        sf.write(str(out), buf, sample_rate, subtype="PCM_24")
         return out, 1.0
 
     min_start = min(n[0] for n in notes)
@@ -377,35 +577,54 @@ def render_midi_file_to_wav(
     else:
         shift = max(0.0, min_start - max(0.0, float(trim_leading_silence_sec)))
     shifted_notes = [(max(0.0, s - shift), max(0.05, e - shift), p, v) for s, e, p, v in notes]
-    max_end = max(e for _, e, _, _ in shifted_notes) + 0.25
+    max_end = max(e for _, e, _, _ in shifted_notes) + 0.55
     total_samples = max(sample_rate // 2, int(round(max_end * sample_rate)))
-    buf = np.zeros(total_samples, dtype=np.float32)
-
-    att = max(1, int(0.005 * sample_rate))
-    rel = max(1, int(0.03 * sample_rate))
-    for s_sec, e_sec, pitch, vel in shifted_notes:
-        s_idx = max(0, int(round(s_sec * sample_rate)))
-        e_idx = min(total_samples, max(s_idx + 1, int(round((e_sec + 0.08) * sample_rate))))
-        dur = e_idx - s_idx
-        t = np.arange(dur, dtype=np.float32) / float(sample_rate)
-        freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
-        omega = 2.0 * np.pi * freq
-        wave = np.sin(omega * t) + 0.45 * np.sin(2.0 * omega * t) + 0.18 * np.sin(3.0 * omega * t)
-        env = np.exp(-t * 3.5).astype(np.float32)
-        if dur > att:
-            env[:att] *= np.linspace(0.0, 1.0, att, dtype=np.float32)
-        r_len = min(rel, dur)
-        env[-r_len:] *= np.linspace(1.0, 0.0, r_len, dtype=np.float32)
-        amp = (vel / 127.0) * 0.25
-        buf[s_idx:e_idx] += (amp * env * wave).astype(np.float32)
-
-    peak = float(np.max(np.abs(buf))) if buf.size > 0 else 0.0
-    if peak > 0.9:
-        buf = buf * (0.9 / peak)
+    total_sec = float(total_samples) / float(sample_rate)
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out), buf[:, np.newaxis], sample_rate, subtype="PCM_24")
-    return out, float(total_samples) / float(sample_rate)
+    rendered_audio: np.ndarray | None = None
+    sf2_path = _find_piano_soundfont()
+
+    # Tier 1: FluidSynth + .sf2
+    if backend in {"auto", "fluidsynth"} and sf2_path is not None:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            fs_tmp = Path(tmp.name)
+        try:
+            if _render_with_fluidsynth(src, sf2_path, fs_tmp, sample_rate):
+                data, _ = sf.read(str(fs_tmp), dtype="float32", always_2d=True)
+                trim_frames = int(round(shift * sample_rate))
+                if trim_frames > 0 and trim_frames < len(data):
+                    data = data[trim_frames:]
+                rendered_audio = data
+        finally:
+            with contextlib.suppress(OSError):
+                fs_tmp.unlink()
+
+    # Tier 2: macOS AVAudioUnitSampler (.sf2 または標準 gs_instruments.dls)
+    if rendered_audio is None and backend in {"auto", "dls"}:
+        soundbank = sf2_path if sf2_path is not None else _MACOS_DLS_PATH
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            dls_tmp = Path(tmp.name)
+        try:
+            if _render_with_macos_dls(shifted_notes, total_sec, dls_tmp, sample_rate, soundbank):
+                data, _ = sf.read(str(dls_tmp), dtype="float32", always_2d=True)
+                rendered_audio = data
+        finally:
+            with contextlib.suppress(OSError):
+                dls_tmp.unlink()
+
+    # Tier 3: ベロシティ連動マルチ倍音 Python ピアノシンセ
+    if rendered_audio is None:
+        rendered_audio = _render_notes_python_synth(shifted_notes, total_samples, sample_rate)
+
+    peak = float(np.max(np.abs(rendered_audio))) if rendered_audio.size > 0 else 0.0
+    if peak > 0.9:
+        rendered_audio = rendered_audio * (0.9 / peak)
+    elif 0.01 < peak < 0.65:
+        rendered_audio = rendered_audio * (0.75 / peak)
+
+    sf.write(str(out), rendered_audio, sample_rate, subtype="PCM_24")
+    return out, float(len(rendered_audio)) / float(sample_rate)
 
 
 def write_simple_notes_smf(

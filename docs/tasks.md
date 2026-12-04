@@ -284,11 +284,11 @@
 ## フェーズ 22：リアルピアノ試聴音源（SF2 / macOS DLS / ベロシティ連動シンセ）対応
 > 実現性：高。macOS 標準の `gs_instruments.dls`（AudioToolbox / CoreAudio）または任意配置 `.sf2`（`FluidSynth`）での高品質レンダリングと、フォールバック用のベロシティ連動マルチ倍音シンセを `midi_utils.py` に統合する。
 
-- [ ] `scripts/common/midi_utils.py` の `render_midi_file_to_wav` を拡張する
+- [x] `scripts/common/midi_utils.py` の `render_midi_file_to_wav` を拡張する
   - ユーザー配置のピアノ `.sf2`（`SoundFont` + `FluidSynth`）または macOS 標準 DLS 音源（`gs_instruments.dls` 等）を用いたピアノ WAV レンダリング経路を実装する（利用不可時は自動フォールバック）
   - フォールバック用の Python シンセを強化し、ベロシティに応じた高次倍音フィルタ（弱打は丸く、強打は明るく鋭いハンマーアタック）・音域別減衰・簡易ステレオ/ルーム共鳴を導入して抑揚差を聴き分けやすくする
-- [ ] `VelocityApplyView` / `ArrangeGeneratorView` / `MelodyBassView` / `HandSplitView` 等の試聴合成が共通経路経由でリアルピアノ音になること、および既存の冒頭無音保持（`trim_leading_silence_sec=None`）が維持されることをテストする
-- [ ] `./scripts/lint.sh --check` 通過と試聴音質の実耳確認を行う
+- [x] `VelocityApplyView` / `ArrangeGeneratorView` / `MelodyBassView` / `HandSplitView` 等の試聴合成が共通経路経由でリアルピアノ音になること、および既存の冒頭無音保持（`trim_leading_silence_sec=None`）が維持されることをテストする
+- [x] `./scripts/lint.sh --check` 通過と試聴音質の実耳確認を行う
 
 ---
 
