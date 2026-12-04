@@ -234,6 +234,56 @@
 
 ---
 
+## フェーズ 18：主旋律・ベース骨格抽出＆検証画面（`melody_bass`）の実装
+> フェーズ 17（ピアノアレンジ自動生成）の必須前提である「単純な主旋律 MIDI」「ベース MIDI」を、既存・採譜 MIDI から効率よく準備・検証できるようにするため、未実装機能の中で最優先で着手する。
+
+- [x] 主旋律・ベース骨格抽出＆検証エンジン（`melody_bass_extractor.py`）を実装する
+  - 単一／複数 MIDI トラックを読み込み（`midi_utils.py` / `hand_splitter.py` の共通ノート構造を活用）、音高・スカイライン・声部連続性に基づく主旋律ライン候補抽出と、最低音・コード進行（`chord_analyzer.py`）整合に基づくベースライン候補抽出を行う
+  - 小節ごとの骨格充足率（主旋律／ベース欠落小節の検出）と検証レポート生成を実装する
+- [x] 主旋律・ベース骨格抽出＆検証 UI（`MelodyBassView.qml` / `melody_bass_bridge.py`）を実装し、`app.py` / `Main.qml` の `melody_bass` 枠へ接続する
+  - `TimelineRuler.qml` / `TimelineScrollView.qml` 連動ピアノロールで抽出結果（主旋律・ベース・伴奏除外ノート）を色分け表示し、ノート単位／小節範囲で役割をワンクリック切替・微調整できるようにする
+  - `<元トラック名> (Melody)` / `<元トラック名> (Bass)` として SoundCraft へ新規トラック出力（固有カラー設定）し、`state/melody_bass.json`（＋必要時 `cache/`）へ編集状態を自動保存・復元する
+- [x] **【追加方針対応】** 主旋律・ベース骨格抽出（`MelodyBassView.qml` / `melody_bass_bridge.py`）および左右手分離（`HandSplitView.qml` / `split_bridge.py`）などノートプレビューを持つ UI へ、`PlaybackTransportBar.qml` によるノート音試聴再生機能を追加する（抽出音・原曲との聴き比べ対応）
+- [ ] `NEXT_MENU_MAP` 導線連携（`transcribe` / `quantize` → `melody_bass` → `arrange_gen`）、抽出・役割編集・状態復元テスト、および `./scripts/lint.sh --check` 通過を確認する（自動テスト・オフスクリーン QML 検証・`./scripts/lint.sh --check` 通過済み、SoundCraft 実機出力確認待ち）
+
+---
+
+## フェーズ 19：ベロシティ・抑揚単独適用画面（`velocity_apply`）の実装
+> 要件定義 第 9.1(4) 節対応。蓄積済み `datasets/velocity_dynamics/` と `pattern_dataset.py` の抑揚適用ロジックを共通利用し、既存のピアノ MIDI へ自然な強弱表情のみを後付けできるようにする。
+
+- [ ] 抑揚単独適用モジュール（`velocity_applicator.py`）を実装する
+  - 重複実装を避け、`pattern_dataset.py`（`VelocityDynamicsStore`, `extract_segment_audio_features`, `apply_velocity_dynamics_pattern`）および `midi_utils.py`（SMF 経由の `CC#64` 保持・クリップ長維持再取り込み）を共通利用する
+  - 対象 MIDI トラック（単一または RH/LH 複数選択）＋基準オーディオ＋コード進行から小節別ダイナミクス適合パターンを選出し、適用強度倍率（`0〜200%`）・最低/最高ベロシティ下限上限を反映できるようにする
+- [ ] ベロシティ・抑揚単独適用 UI（`VelocityApplyView.qml` / `velocity_bridge.py`）を実装し、`app.py` / `Main.qml` の `velocity_apply` 枠へ接続する
+  - 小節単位での原曲盛り上がり・適用前後のベロシティ平均/強弱カーブ比較表示、および `PlaybackTransportBar.qml` による原曲＋抑揚反映後 MIDI の同時試聴を提供する
+  - 調整パラメータ・適用結果を `state/velocity_apply.json` へ自動保存・復元し、SoundCraft へ新規トラック出力（固有カラー・元トラックミュート選択可）する
+- [ ] `NEXT_MENU_MAP` 導線連携、適用前後比較・`CC#64` 保持テスト、および `./scripts/lint.sh --check` 通過を確認する
+
+---
+
+## フェーズ 20：MusicXML / 楽譜エクスポート画面（`musicxml_export`）の実装
+> 要件定義 第 2.2.1 節対応。制作フローの最終成果物として、確定済みテンポ・拍子・調・コード・左右手 MIDI から譜面ソフト（MuseScore / Dorico 等）互換の MusicXML を書き出す。
+
+- [ ] 譜面生成ライブラリ選定および MusicXML エクスポータ（`musicxml_exporter.py`）を実装する
+  - Python 最新安定版ライブラリまたは軽量標準 XML 生成方式を選定（導入時は `uv` で最新安定版を確認）
+  - 確定テンポマップ・拍子（`4/4` / `3/4` / `6/8`）・転調キー（調号）・コードネーム（`<harmony>`）・RH/LH 大譜表（ト音記号／ヘ音記号）・タイ・連符・`CC#64` ペダル表記を出力し、未分離トラック選択時は `hand_splitter.py` を共通利用して自動 RH/LH 分離にも対応する
+- [ ] MusicXML エクスポート UI（`MusicXmlExportView.qml` / `musicxml_bridge.py`）を実装し、`app.py` / `Main.qml` の `musicxml_export` 枠へ接続する
+  - RH/LH トラック選択、コードソース選択（SoundCraft マーカー / `cache/chords_*.json` / `cache/chord_autosave.json`）、譜面タイトル・作曲者・最小音価量子化設定、出力先ダイアログ（既定 `work/`）、小節プレビュー要約、および `state/musicxml_export.json` 状態復元を実装する
+- [ ] `NEXT_MENU_MAP` 導線連携（`arrange_gen` / `split` / `chord` → `musicxml_export`）、XML 構造・大譜表・転調/コード/ペダル出力テスト、および `./scripts/lint.sh --check` 通過を確認する
+
+---
+
+## フェーズ 21：操作ログ・検索ワード統計ビューア（`log_analytics`）の実装
+> 要件定義 第 2.2.1 節および 第 2.5 節対応。定期的な UI・検索タグ見直しをアプリ内で即座に集計・確認できるようにする。
+
+- [ ] `scripts/common/session_logger.py` の集計機能を拡張する（専用パーサーを別実装せず共通基盤へ一元化）
+  - 既存の `summarize_ui_usage` を拡張し、`logs/`（`.jsonl` / `.jsonl.gz` / `.log` / `.log.gz`）から画面別・ボタン別の使用頻度、**`menu_search`（ヒット 0 件ワード・検索直後の選択メニュー遷移）**、エラー発生時の直前操作コンテキストを集計できるようにする
+- [ ] 統計ビューア UI（`LogAnalyticsView.qml` / `analytics_bridge.py`）を実装し、`app.py` / `Main.qml` の `log_analytics` 枠へ接続する
+  - セッション期間フィルタ、機能/ボタン別使用頻度ランキング、未ヒット検索ワード一覧（追加候補タグ提案付き）、エラーログ抜粋表示、および `docs/tasks.md` 運用見直し欄向けの Markdown レポートコピー出力を実装する（`state/log_analytics.json` 復元対応）
+- [ ] `.jsonl` / `.gz` 混在ログ集計テスト・QML ロード検証・`./scripts/lint.sh --check` 通過を確認する
+
+---
+
 ## 運用・定期保守タスク：UI 使用頻度・検索ワード＆エラーログ見直し
 - [ ] 【定期】`logs/` に蓄積された操作ログ（ボタンクリック／操作回数）・**メニュー検索ワードログ（`menu_search`：検索語・ヒット 0 件・検索直後の遷移）**・実行エラーログを集計・確認し、使用頻度の少ない機能／ボタン、追加すべき検索タグ、およびユーザーエラーが多い UI の見直し検討内容をこのセクションへ追記更新する（各フェーズ完了後または一定利用ごとに実施）
   - *2026-12-02 見直し結果（`logs/session_20261202_220135_*` 分析）*:

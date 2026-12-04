@@ -29,7 +29,7 @@ def parse_tempo_events_from_session(session: dict[str, Any]) -> list[tuple[int, 
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            at = int(item.get("at", 0))
+            at = int(item.get("at", item.get("tick", 0)))
             bpm = max(10.0, float(item.get("bpm", 120.0)))
             events.append((at, bpm))
     if not events:
@@ -86,9 +86,9 @@ def clear_session_tempos(
     # 後ろから削除してサンプル位置のずれを最小化する
     removable_ats = sorted(
         {
-            int(item.get("at", 0))
+            int(item.get("at", item.get("tick", 0)))
             for item in tempos
-            if isinstance(item, dict) and int(item.get("at", 0)) > 0
+            if isinstance(item, dict) and int(item.get("at", item.get("tick", 0))) > 0
         },
         reverse=True,
     )
@@ -332,7 +332,7 @@ def render_midi_file_to_wav(
     out_wav: str | Path,
     *,
     sample_rate: int = 44100,
-    trim_leading_silence_sec: float = 0.25,
+    trim_leading_silence_sec: float | None = 0.25,
 ) -> tuple[Path, float]:
     """SMF (.mid) を軽量ピアノシンセで WAV へ合成し、(出力パス, 秒数) を返す。"""
     src = Path(midi_path).expanduser().resolve()
@@ -372,7 +372,10 @@ def render_midi_file_to_wav(
         return out, 1.0
 
     min_start = min(n[0] for n in notes)
-    shift = max(0.0, min_start - max(0.0, float(trim_leading_silence_sec)))
+    if trim_leading_silence_sec is None:
+        shift = 0.0
+    else:
+        shift = max(0.0, min_start - max(0.0, float(trim_leading_silence_sec)))
     shifted_notes = [(max(0.0, s - shift), max(0.05, e - shift), p, v) for s, e, p, v in notes]
     max_end = max(e for _, e, _, _ in shifted_notes) + 0.25
     total_samples = max(sample_rate // 2, int(round(max_end * sample_rate)))
@@ -403,3 +406,56 @@ def render_midi_file_to_wav(
     out.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out), buf[:, np.newaxis], sample_rate, subtype="PCM_24")
     return out, float(total_samples) / float(sample_rate)
+
+
+def write_simple_notes_smf(
+    out_path: str | Path,
+    notes: list[Any],
+    *,
+    bpm: float = 120.0,
+    beats_per_bar: int = 4,
+    ticks_per_beat: int = DEFAULT_TICKS_PER_QUARTER,
+) -> Path:
+    """ノート列（属性または辞書）を SMF へ保存する。"""
+    out = Path(out_path).expanduser().resolve()
+    mid = mido.MidiFile(ticks_per_beat=ticks_per_beat)
+    track = mido.MidiTrack()
+    mid.tracks.append(track)
+    track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(max(10.0, float(bpm))), time=0))
+    track.append(
+        mido.MetaMessage(
+            "time_signature", numerator=max(1, int(beats_per_bar)), denominator=4, time=0
+        )
+    )
+
+    events: list[tuple[int, int, mido.Message]] = []
+    for n in notes:
+        if isinstance(n, dict):
+            on_t = max(0, int(n.get("abs_ticks", 0)))
+            dur_t = max(1, int(n.get("length_ticks", 1)))
+            pitch = max(0, min(127, int(n.get("pitch", 60))))
+            vel = max(1, min(127, int(n.get("velocity", 80))))
+        else:
+            on_t = max(0, int(getattr(n, "abs_ticks", 0)))
+            dur_t = max(1, int(getattr(n, "length_ticks", 1)))
+            pitch = max(0, min(127, int(getattr(n, "pitch", 60))))
+            vel = max(1, min(127, int(getattr(n, "velocity", 80))))
+        off_t = max(on_t + 1, on_t + dur_t)
+        events.append(
+            (on_t, 1, mido.Message("note_on", note=pitch, velocity=vel, channel=0, time=0))
+        )
+        events.append(
+            (off_t, 0, mido.Message("note_off", note=pitch, velocity=0, channel=0, time=0))
+        )
+
+    events.sort(key=lambda item: (item[0], item[1]))
+    cur_t = 0
+    for tick, _order, msg in events:
+        msg.time = max(0, tick - cur_t)
+        track.append(msg)
+        cur_t = tick
+    track.append(mido.MetaMessage("end_of_track", time=0))
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    mid.save(str(out))
+    return out

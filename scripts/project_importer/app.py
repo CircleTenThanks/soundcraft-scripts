@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
 from scripts.common.qml_host import run_qml_app
 from scripts.common.session_logger import SessionLogger
@@ -26,6 +27,7 @@ from scripts.project_importer.logic import (
     list_instrument_tracks,
     save_track_preset,
 )
+from scripts.project_importer.melody_bass_bridge import MelodyBassBridge
 from scripts.project_importer.quantize_bridge import MidiQuantizeBridge
 from scripts.project_importer.split_bridge import HandSplitBridge
 from scripts.project_importer.sync_bridge import TrackSyncBridge
@@ -248,10 +250,11 @@ MENU_CATALOG: list[dict[str, Any]] = [
         "category": "4. 楽曲構造解析（コード・調）",
         "title": "主旋律・ベース骨格抽出＆検証",
         "description": (
-            "アレンジ自動生成の前提となる主旋律・ベースラインの抽出・確認を行います（実装予定）。"
+            "既存／採譜 MIDI から主旋律ラインとベースラインを自動抽出・手動検証し、"
+            "アレンジ生成用の骨格トラックとして出力します。"
         ),
         "tags": ["メロディ", "主旋律", "ベース", "骨格", "ボーカル", "抽出"],
-        "planned": True,
+        "planned": False,
     },
     {
         "id": "dataset",
@@ -325,6 +328,7 @@ NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
     "transcribe": [
         ("midi_scale", "録音テンポとのズレや倍速/半速を補正します"),
         ("quantize", "重複・サステイン・クオンタイズで演奏を整えます"),
+        ("melody_bass", "採譜結果から主旋律・ベース骨格を抽出・検証します"),
         ("split", "単一 MIDI を右手/左手へ分離します"),
         ("sync", "基準オーディオと 1 拍ごとに同期します"),
     ],
@@ -339,6 +343,7 @@ NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
         ("chord", "コード検出・コードトラック編集へ進みます"),
     ],
     "quantize": [
+        ("melody_bass", "整形済み MIDI から主旋律・ベース骨格を抽出・検証します"),
         ("split", "整形済み MIDI を右手/左手へ分離します"),
         ("dataset", "アレンジパターン＆抑揚データセットへ収録します"),
         ("chord", "コード検出＆コード・キー編集へ進みます"),
@@ -348,8 +353,13 @@ NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
         ("arrange_gen", "収録済みデータセットでアレンジ自動生成を行います"),
     ],
     "chord": [
+        ("melody_bass", "確定コードを参照して主旋律・ベース骨格を抽出します"),
         ("dataset", "確定コード進行を用いてパターン＆抑揚を収録します"),
         ("arrange_gen", "確定コード進行と骨格 MIDI からアレンジを生成します"),
+    ],
+    "melody_bass": [
+        ("arrange_gen", "抽出した主旋律・ベース骨格を使ってアレンジを自動生成します"),
+        ("chord", "コード進行・キーを確認・調整します"),
     ],
     "dataset": [
         ("arrange_gen", "蓄積データセットを使ってピアノアレンジを自動生成します"),
@@ -481,6 +491,14 @@ class ProjectImporterBridge(QObject):
     def activeMenuId(self) -> str:
         """前回開いていたメニュー ID を返す。"""
         return self._active_menu_id
+
+    @Slot(str)
+    def copyTextToClipboard(self, text: str) -> None:
+        """指定文字列（機能名など）をクリップボードへコピーする。"""
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(str(text))
+        self.logUiAction("Main", "copyMenuTitle", str(text))
 
     @Slot(str)
     def saveActiveMenu(self, menu_id: str) -> None:
@@ -1010,6 +1028,11 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
+    melody_bass_bridge = MelodyBassBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
+    )
     bridge.refreshInstruments()
     qml_path = Path(__file__).resolve().parent / "Main.qml"
     return run_qml_app(
@@ -1024,6 +1047,7 @@ def main() -> int:
             "datasetBridge": dataset_bridge,
             "transcribeBridge": transcribe_bridge,
             "arrangeBridge": arrange_bridge,
+            "melodyBassBridge": melody_bass_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

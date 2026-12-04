@@ -117,9 +117,10 @@ class TempoAnalysisBridge(QObject):
         self._player.set_music_volume(self._music_volume, self._music_muted)
         self._player.set_click_volume(self._click_volume, self._click_muted)
 
-        if self._audio_path and Path(self._audio_path).is_file() and self._beat_times:
+        if self._audio_path and self._beat_times:
             with contextlib.suppress(Exception):
-                self._player.load_audio(self._audio_path, self._beat_times)
+                if Path(self._audio_path).is_file():
+                    self._player.load_audio(self._audio_path, self._beat_times)
 
         self._restoring = False
 

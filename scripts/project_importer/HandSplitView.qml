@@ -319,7 +319,7 @@ ColumnLayout {
 
                     Layout.fillHeight: true
                     Layout.fillWidth: true
-                    autoFollow: false
+                    autoFollow: root.splitBridge.playing
                     durationSec: root.splitBridge.durationSec
                     playheadSec: root.splitBridge.playheadSec
 
@@ -356,6 +356,10 @@ ColumnLayout {
 
                             Connections {
                                 function onParamsChanged() {
+                                    pianoCanvas.requestPaint();
+                                }
+
+                                function onPlaybackChanged() {
                                     pianoCanvas.requestPaint();
                                 }
 
@@ -500,6 +504,46 @@ ColumnLayout {
                                     var clickedPitch = Math.round(maxP - ((mouse.y - headerH) / rowH) + 0.5);
                                     root.splitBridge.toggleNoteAt(clickedTicks, clickedPitch);
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            PlaybackTransportBar {
+                Layout.fillWidth: true
+                clickMuted: root.splitBridge.clickMuted
+                clickVolume: root.splitBridge.clickVolume
+                durationSec: root.splitBridge.durationSec
+                musicMuted: root.splitBridge.musicMuted
+                musicVolume: root.splitBridge.musicVolume
+                playheadSec: root.splitBridge.playheadSec
+                playing: root.splitBridge.playing
+                onClickMuteToggled: checked => root.splitBridge.clickMuted = checked
+                onClickVolumeMoved: value => root.splitBridge.clickVolume = value
+                onMusicMuteToggled: checked => root.splitBridge.musicMuted = checked
+                onMusicVolumeMoved: value => root.splitBridge.musicVolume = value
+                onSeekToStartRequested: root.splitBridge.seekToStart()
+                onStepBarRequested: delta => root.splitBridge.stepBar(delta)
+                onStopPlaybackRequested: root.splitBridge.stopPlayback()
+                onTogglePlaybackRequested: root.splitBridge.togglePlayback()
+
+                RowLayout {
+                    spacing: 6
+
+                    Label {
+                        text: "試聴対象:"
+                    }
+
+                    ComboBox {
+                        Layout.preferredWidth: 155
+                        currentIndex: ["both", "RH", "LH"].indexOf(root.splitBridge.previewFilterMode)
+                        enabled: !root.splitBridge.busy
+                        model: ["両手 (RH + LH)", "右手のみ (RH)", "左手のみ (LH)"]
+                        onActivated: function (idx) {
+                            const modes = ["both", "RH", "LH"];
+                            if (idx >= 0 && idx < modes.length) {
+                                root.splitBridge.previewFilterMode = modes[idx];
                             }
                         }
                     }

@@ -21,12 +21,6 @@ ColumnLayout {
         onAccepted: root.chordBridge.loadChordJson(chordJsonDialog.selectedFile)
     }
 
-    Shortcut {
-        enabled: root.visible && root.chordBridge.durationSec > 0 && !(root.Window.activeFocusItem instanceof TextEdit) && !(root.Window.activeFocusItem instanceof TextInput)
-        sequence: "Space"
-        onActivated: root.chordBridge.togglePlayback()
-    }
-
     GroupBox {
         Layout.fillWidth: true
         title: "コード検出設定 & ズーム"

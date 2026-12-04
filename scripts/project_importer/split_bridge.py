@@ -10,9 +10,10 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
-from scripts.common.midi_utils import CACHE_DIR
+from scripts.common.midi_utils import CACHE_DIR, render_midi_file_to_wav, write_simple_notes_smf
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.hand_splitter import (
     HandNote,
     HandSplitPlan,
@@ -34,6 +35,7 @@ class HandSplitBridge(QObject):
     tracksChanged = Signal()
     paramsChanged = Signal()
     previewChanged = Signal()
+    playbackChanged = Signal()
     busyChanged = Signal()
 
     _tracksLoaded = Signal(list)
@@ -68,7 +70,20 @@ class HandSplitBridge(QObject):
         self._lh_track_name = str(saved.get("lh_track_name", "Left Hand"))
         self._mute_source = bool(saved.get("mute_source", True))
         self._zoom = float(saved.get("zoom", 1.0))
+        self._preview_filter_mode = str(saved.get("preview_filter_mode", "both"))
         self._playhead_sec = 0.0
+        self._playing = False
+        self._music_volume = float(saved.get("music_volume", 0.85))
+        self._music_muted = bool(saved.get("music_muted", False))
+        self._click_volume = float(saved.get("click_volume", 0.40))
+        self._click_muted = bool(saved.get("click_muted", True))
+        self._preview_dirty = True
+
+        self._player = AudioClickPreviewPlayer(self)
+        self._player.set_music_volume(self._music_volume, self._music_muted)
+        self._player.set_click_volume(self._click_volume, self._click_muted)
+        self._player.positionChanged.connect(self._on_audio_pos)
+        self._player.playingChanged.connect(self._on_audio_state)
 
         self._session: dict[str, Any] = {}
         self._source_track: dict[str, Any] = {}
@@ -185,6 +200,11 @@ class HandSplitBridge(QObject):
                 "lh_track_name": self._lh_track_name,
                 "mute_source": self._mute_source,
                 "zoom": self._zoom,
+                "preview_filter_mode": self._preview_filter_mode,
+                "music_volume": self._music_volume,
+                "music_muted": self._music_muted,
+                "click_volume": self._click_volume,
+                "click_muted": self._click_muted,
                 "autosave_json_path": autosave_path,
             },
         )
@@ -275,7 +295,7 @@ class HandSplitBridge(QObject):
             self._zoom = val
             self.paramsChanged.emit()
 
-    @Property(float, notify=paramsChanged)
+    @Property(float, notify=playbackChanged)
     def playheadSec(self) -> float:
         """ルーラー上のシーク位置（秒）。"""
         return self._playhead_sec
@@ -285,7 +305,156 @@ class HandSplitBridge(QObject):
         val = max(0.0, min(self.durationSec, float(value)))
         if abs(self._playhead_sec - val) > 1e-4:
             self._playhead_sec = val
+            self._player.seek(val)
+            self.playbackChanged.emit()
+
+    @Property(bool, notify=playbackChanged)
+    def playing(self) -> bool:
+        return self._playing
+
+    @Property(float, notify=playbackChanged)
+    def musicVolume(self) -> float:
+        return self._music_volume
+
+    @musicVolume.setter
+    def musicVolume(self, value: float) -> None:
+        val = max(0.0, min(1.0, float(value)))
+        if abs(self._music_volume - val) > 1e-6:
+            self._music_volume = val
+            self._player.set_music_volume(val, self._music_muted)
+            self._save_state()
+            self.playbackChanged.emit()
+
+    @Property(bool, notify=playbackChanged)
+    def musicMuted(self) -> bool:
+        return self._music_muted
+
+    @musicMuted.setter
+    def musicMuted(self, value: bool) -> None:
+        val = bool(value)
+        if self._music_muted != val:
+            self._music_muted = val
+            self._player.set_music_volume(self._music_volume, val)
+            self._save_state()
+            self.playbackChanged.emit()
+
+    @Property(float, notify=playbackChanged)
+    def clickVolume(self) -> float:
+        return self._click_volume
+
+    @clickVolume.setter
+    def clickVolume(self, value: float) -> None:
+        val = max(0.0, min(1.0, float(value)))
+        if abs(self._click_volume - val) > 1e-6:
+            self._click_volume = val
+            self._player.set_click_volume(val, self._click_muted)
+            self._save_state()
+            self.playbackChanged.emit()
+
+    @Property(bool, notify=playbackChanged)
+    def clickMuted(self) -> bool:
+        return self._click_muted
+
+    @clickMuted.setter
+    def clickMuted(self, value: bool) -> None:
+        val = bool(value)
+        if self._click_muted != val:
+            self._click_muted = val
+            self._player.set_click_volume(self._click_volume, val)
+            self._save_state()
+            self.playbackChanged.emit()
+
+    @Property(str, notify=paramsChanged)
+    def previewFilterMode(self) -> str:
+        return self._preview_filter_mode
+
+    @previewFilterMode.setter
+    def previewFilterMode(self, value: str) -> None:
+        val = str(value)
+        if val in {"both", "RH", "LH"} and self._preview_filter_mode != val:
+            self._preview_filter_mode = val
+            self._preview_dirty = True
             self.paramsChanged.emit()
+            if self._playing:
+                self._player.stop()
+                self._prepare_preview_audio()
+                self._player.seek(self._playhead_sec)
+                self._player.play()
+
+    @Slot(float)
+    def _on_audio_pos(self, sec: float) -> None:
+        self._playhead_sec = float(sec)
+        self.playbackChanged.emit()
+
+    @Slot(bool)
+    def _on_audio_state(self, playing: bool) -> None:
+        self._playing = bool(playing)
+        self.playbackChanged.emit()
+
+    def _prepare_preview_audio(self) -> bool:
+        if not self._plan or not self._plan.notes:
+            return False
+        mode = self._preview_filter_mode
+        if mode == "RH":
+            target_notes = [n for n in self._plan.notes if n.hand == "RH"]
+        elif mode == "LH":
+            target_notes = [n for n in self._plan.notes if n.hand == "LH"]
+        else:
+            target_notes = list(self._plan.notes)
+        if not target_notes:
+            self._log_cb("試聴対象のノートがありません。")
+            return False
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        mid_out = CACHE_DIR / "hand_split_preview.mid"
+        wav_out = CACHE_DIR / "hand_split_preview.wav"
+        write_simple_notes_smf(
+            mid_out,
+            target_notes,
+            bpm=self._plan.bpm,
+            beats_per_bar=self._plan.beats_per_bar,
+            ticks_per_beat=TICKS_PER_QUARTER,
+        )
+        render_midi_file_to_wav(mid_out, wav_out, trim_leading_silence_sec=None)
+        beat_sec = 60.0 / max(10.0, float(self._plan.bpm))
+        num_beats = max(1, int(self.durationSec / beat_sec) + 2)
+        beat_times = [i * beat_sec for i in range(num_beats)]
+        self._player.load_audio(wav_out, beat_times)
+        self._preview_dirty = False
+        return True
+
+    @Slot()
+    def togglePlayback(self) -> None:
+        if not self.hasPlan:
+            return
+        if self._playing:
+            self._player.stop()
+            return
+        if self._preview_dirty and not self._prepare_preview_audio():
+            return
+        self._player.seek(self._playhead_sec)
+        self._player.play()
+
+    @Slot()
+    def stopPlayback(self) -> None:
+        self._player.stop()
+        self._playhead_sec = 0.0
+        self.playbackChanged.emit()
+
+    @Slot()
+    def seekToStart(self) -> None:
+        self.playheadSec = 0.0
+
+    @Slot(int)
+    def stepBar(self, delta: int) -> None:
+        if not self._plan:
+            return
+        bar_sec = float(max(1, self._plan.beats_per_bar)) * (
+            60.0 / max(10.0, float(self._plan.bpm))
+        )
+        self.playheadSec = max(
+            0.0, min(self.durationSec, self._playhead_sec + float(delta) * bar_sec)
+        )
 
     @Property(float, notify=previewChanged)
     def durationSec(self) -> float:
@@ -421,6 +590,7 @@ class HandSplitBridge(QObject):
             }
             for w in self._plan.warnings
         ]
+        self._preview_dirty = True
         self._summary_text = self._plan.summary_text
         self.previewChanged.emit()
 

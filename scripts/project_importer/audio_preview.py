@@ -147,7 +147,7 @@ class AudioClickPreviewPlayer(QObject):
         self.playingChanged.emit(True)
 
     def stop(self) -> None:
-        """再生を停止する。"""
+        """再生を一時停止・停止する（再生カーソルは保持）。"""
         self._pump_timer.stop()
         if self._sink is not None:
             self._sink.stop()
@@ -155,6 +155,10 @@ class AudioClickPreviewPlayer(QObject):
         if self._playing:
             self._playing = False
             self.playingChanged.emit(False)
+
+    def pause(self) -> None:
+        """再生を一時停止する（stop と同等に現在位置を保持）。"""
+        self.stop()
 
     def seek(self, seconds: float) -> None:
         """再生位置を移動する。"""

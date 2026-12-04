@@ -1659,12 +1659,17 @@ def apply_chords_to_soundcraft_markers(
         client.execute("view.ruler", {"ruler": "chords", "visible": True})
     with contextlib.suppress(Exception):
         client.execute("view.ruler", {"ruler": "key", "visible": True})
+    with contextlib.suppress(Exception):
+        client.execute("view.ruler", {"ruler": "markers", "visible": False})
     if int(key_ruler) in {2, 3, 4, 5}:
         with contextlib.suppress(Exception):
-            client.execute(f"view.ruler_markers{int(key_ruler)}", {"visible": True})
+            client.execute(f"view.ruler_markers{int(key_ruler)}", {"visible": False})
     with contextlib.suppress(Exception):
         client.execute("view.marker_ruler_lane_color", {"value": True})
-    log(f"Chords / Key ルーラーおよび Markers {key_ruler} を表示・色分け設定にしました。")
+    log(
+        f"Chords / Key ルーラーを表示・色分け設定にし、"
+        f"空の Markers / 重複 Markers {key_ruler} レーンを非表示にしました。"
+    )
     return added
 
 

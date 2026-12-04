@@ -20,6 +20,7 @@ ApplicationWindow {
     required property var bridge
     required property var chordBridge
     required property var datasetBridge
+    required property var melodyBassBridge
     required property var quantizeBridge
     required property var splitBridge
     required property var syncBridge
@@ -37,7 +38,8 @@ ApplicationWindow {
             "quantize": 6,
             "chord": 7,
             "dataset": 8,
-            "arrange_gen": 9
+            "arrange_gen": 9,
+            "melody_bass": 10
         };
         const items = window.bridge.menuItems || [];
         let found = null;
@@ -60,7 +62,7 @@ ApplicationWindow {
         if (stackMap[menuId] !== undefined) {
             window.activeStackIndex = stackMap[menuId];
         } else {
-            window.activeStackIndex = 10;
+            window.activeStackIndex = 11;
         }
         if (menuId === "tempo") {
             window.tempoBridge.refreshTracks();
@@ -78,6 +80,8 @@ ApplicationWindow {
             window.datasetBridge.refreshSessionAndStats();
         } else if (menuId === "arrange_gen") {
             window.arrangeBridge.refreshSessionAndPresets();
+        } else if (menuId === "melody_bass") {
+            window.melodyBassBridge.refreshTracks();
         }
     }
 
@@ -123,6 +127,35 @@ ApplicationWindow {
                 font.bold: true
                 font.pixelSize: 14
                 text: window.currentMenuTitle
+            }
+
+            Button {
+                id: copyMenuTitleBtn
+
+                property bool copiedNotice: false
+
+                Timer {
+                    id: copiedResetTimer
+
+                    interval: 1500
+                    onTriggered: copyMenuTitleBtn.copiedNotice = false
+                }
+
+                ToolTip.delay: 150
+                ToolTip.text: copyMenuTitleBtn.copiedNotice ? "コピーしました" : "機能名をクリップボードにコピー"
+                ToolTip.visible: hovered || copyMenuTitleBtn.copiedNotice
+                display: AbstractButton.IconOnly
+                icon.color: palette.buttonText
+                icon.height: 15
+                icon.source: "../common/icons/content_copy.svg"
+                icon.width: 15
+                implicitHeight: 26
+                implicitWidth: 28
+                onClicked: {
+                    window.bridge.copyTextToClipboard(window.currentMenuTitle);
+                    copyMenuTitleBtn.copiedNotice = true;
+                    copiedResetTimer.restart();
+                }
             }
 
             Label {
@@ -549,6 +582,10 @@ ApplicationWindow {
 
                     ArrangeGeneratorView {
                         arrangeBridge: window.arrangeBridge
+                    }
+
+                    MelodyBassView {
+                        melodyBassBridge: window.melodyBassBridge
                     }
 
                     PlaceholderView {

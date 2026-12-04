@@ -8,7 +8,7 @@ from typing import Any
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
-from scripts.common.midi_utils import CACHE_DIR
+from scripts.common.midi_utils import CACHE_DIR, import_midi_file_to_soundcraft
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
 from scripts.project_importer.logic import assign_unique_track_colors
@@ -310,15 +310,7 @@ class AudioToMidiBridge(QObject):
                 )
 
                 notes = load_midi_notes_for_hand_split(saved_mid)
-                before_ids = {int(t["id"]) for t in session.get("tracks", []) if "id" in t}
-                client.execute("file.import_midi", {"path": str(saved_mid), "at": 0})
                 after_session = client.session_inspect("summary")
-                new_tracks = [
-                    t
-                    for t in after_session.get("tracks", [])
-                    if "id" in t and int(t["id"]) not in before_ids
-                ]
-
                 final_name = out_name or f"{base_name} (AMT)"
                 existing_names = {
                     str(t.get("name", "")) for t in after_session.get("tracks", []) if "id" in t
@@ -329,13 +321,14 @@ class AudioToMidiBridge(QObject):
                         suffix_num += 1
                     final_name = f"{final_name} ({suffix_num})"
 
-                created_ids: list[int] = []
-                for nt in new_tracks:
-                    ntid = int(nt["id"])
-                    created_ids.append(ntid)
-                    client.execute("track.rename", {"track": ntid, "name": final_name})
-                if created_ids:
-                    assign_unique_track_colors(client, created_ids, log_cb=self._log_cb)
+                created_ids = import_midi_file_to_soundcraft(
+                    client,
+                    saved_mid,
+                    target_name=final_name,
+                    tempo_map=False,
+                    assign_colors_cb=assign_unique_track_colors,
+                    log_cb=self._log_cb,
+                )
 
                 msg = (
                     f"採譜・反映完了!\n"

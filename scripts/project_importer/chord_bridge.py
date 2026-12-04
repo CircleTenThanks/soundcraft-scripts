@@ -150,19 +150,22 @@ class ChordAnalysisBridge(QObject):
         self._chord_player = ChordPreviewPlayer(self)
 
         autosave_raw = str(saved.get("autosave_json_path", "")).strip()
-        if autosave_raw and Path(autosave_raw).is_file():
+        if autosave_raw:
             try:
-                res = ChordAnalysisResult.load_json(autosave_raw)
-                self._result = res
-                if res.segments:
-                    if not (0 <= self._selected_segment_index < len(res.segments)):
-                        self._selected_segment_index = 0
-                    self._sync_editor_from_chord(res.segments[self._selected_segment_index].chord)
-                else:
-                    self._selected_segment_index = -1
-                if res.audio_path and Path(res.audio_path).is_file():
-                    self._audio_player.load_audio(res.audio_path, res.beat_times)
-                    self._rebuild_chord_overlay()
+                if Path(autosave_raw).is_file():
+                    res = ChordAnalysisResult.load_json(autosave_raw)
+                    self._result = res
+                    if res.segments:
+                        if not (0 <= self._selected_segment_index < len(res.segments)):
+                            self._selected_segment_index = 0
+                        self._sync_editor_from_chord(
+                            res.segments[self._selected_segment_index].chord
+                        )
+                    else:
+                        self._selected_segment_index = -1
+                    if res.audio_path and Path(res.audio_path).is_file():
+                        self._audio_player.load_audio(res.audio_path, res.beat_times)
+                        self._rebuild_chord_overlay()
             except Exception:
                 self._result = None
                 self._selected_segment_index = -1

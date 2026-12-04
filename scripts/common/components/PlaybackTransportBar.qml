@@ -41,6 +41,12 @@ Flow {
 
     spacing: 8
 
+    Shortcut {
+        enabled: bar.visible && bar.durationSec > 0 && !(bar.Window.activeFocusItem instanceof TextEdit) && !(bar.Window.activeFocusItem instanceof TextInput)
+        sequence: "Space"
+        onActivated: bar.togglePlaybackRequested()
+    }
+
     RowLayout {
         spacing: 3
 
