@@ -29,6 +29,7 @@ from scripts.project_importer.logic import (
     save_track_preset,
 )
 from scripts.project_importer.melody_bass_bridge import MelodyBassBridge
+from scripts.project_importer.musicxml_bridge import MusicXmlExportBridge
 from scripts.project_importer.quantize_bridge import MidiQuantizeBridge
 from scripts.project_importer.split_bridge import HandSplitBridge
 from scripts.project_importer.sync_bridge import TrackSyncBridge
@@ -297,10 +298,10 @@ MENU_CATALOG: list[dict[str, Any]] = [
         "category": "5. アレンジ学習・自動生成",
         "title": "MusicXML / 楽譜エクスポート",
         "description": (
-            "確定テンポ・調・左右手 MIDI をもとに楽譜・MusicXML 形式で書き出します（実装予定）。"
+            "確定テンポ・拍子・調・コード・左右手 MIDI をもとに大譜表 MusicXML を書き出します。"
         ),
-        "tags": ["楽譜", "譜面", "MusicXML", "スコア", "書き出し"],
-        "planned": True,
+        "tags": ["楽譜", "譜面", "MusicXML", "スコア", "書き出し", "大譜表", "MuseScore", "Dorico"],
+        "planned": False,
     },
     {
         "id": "log_analytics",
@@ -360,11 +361,13 @@ NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
         ("velocity_apply", "左右手分離済みトラックへ強弱抑揚を後付けします"),
         ("dataset", "左右手分離済み MIDI をデータセットへ収録します"),
         ("arrange_gen", "収録済みデータセットでアレンジ自動生成を行います"),
+        ("musicxml_export", "左右手 MIDI を MusicXML 楽譜として書き出します"),
     ],
     "chord": [
         ("melody_bass", "確定コードを参照して主旋律・ベース骨格を抽出します"),
         ("dataset", "確定コード進行を用いてパターン＆抑揚を収録します"),
         ("arrange_gen", "確定コード進行と骨格 MIDI からアレンジを生成します"),
+        ("musicxml_export", "確定コード・調を楽譜へ反映して MusicXML を書き出します"),
     ],
     "melody_bass": [
         ("arrange_gen", "抽出した主旋律・ベース骨格を使ってアレンジを自動生成します"),
@@ -378,6 +381,10 @@ NEXT_MENU_MAP: dict[str, list[tuple[str, str]]] = {
         ("quantize", "生成アレンジ MIDI のクオンタイズ・クリーンアップを微調整します"),
         ("split", "生成結果の右手/左手割り当てを個別編集します"),
         ("dataset", "新規パターンをデータセットへ追加収録します"),
+        ("musicxml_export", "完成したピアノアレンジを MusicXML 楽譜として書き出します"),
+    ],
+    "musicxml_export": [
+        ("log_analytics", "制作フローの操作ログ・統計を確認します"),
     ],
 }
 
@@ -1244,6 +1251,11 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
+    musicxml_bridge = MusicXmlExportBridge(
+        log_callback=bridge._append_log,
+        get_port_callback=lambda: bridge.port,
+        ui_log_callback=bridge.logUiAction,
+    )
     bridge.registerStartupTasks(
         [
             ("テンポ解析の音声波形を復元中...", tempo_bridge.restoreDeferredState),
@@ -1265,6 +1277,7 @@ def main() -> int:
             "arrangeBridge": arrange_bridge,
             "melodyBassBridge": melody_bass_bridge,
             "velocityBridge": velocity_bridge,
+            "musicXmlBridge": musicxml_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

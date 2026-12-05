@@ -200,10 +200,22 @@ def _hand_local_cost(
         cost += 0.08 * span
 
     for p in pitches:
-        if is_rh and p < split_pitch:
-            cost += 1.2 * (split_pitch - p)
-        elif not is_rh and p > split_pitch:
-            cost += 1.2 * (p - split_pitch)
+        if is_rh:
+            if p < 48:
+                # 右手への低音ベース域侵入は極めて異常なため保持音スパン回避より優先して抑止する
+                cost += 300.0 + 35.0 * (48 - p)
+            elif p < 55:
+                cost += 12.0 * (55 - p)
+            if p < split_pitch:
+                cost += 1.2 * (split_pitch - p)
+        else:
+            if p >= 79:
+                # 左手への超高音メロディ域侵入は右手に委ねるよう強く抑止する
+                cost += 300.0 + 35.0 * (p - 79)
+            elif p >= 72:
+                cost += 18.0 * (p - 71)
+            if p > split_pitch:
+                cost += 1.2 * (p - split_pitch)
     return cost
 
 
@@ -399,17 +411,17 @@ def split_notes_two_hands(
                     if held_rh_p and rh_p:
                         comb_rh = held_rh_p + rh_p
                         if len(comb_rh) > max_fingers:
-                            trans += 250.0 * (len(comb_rh) - max_fingers)
+                            trans += min(260.0, 200.0 * (len(comb_rh) - max_fingers))
                         rh_sp = max(comb_rh) - min(comb_rh)
                         if rh_sp > max_span:
-                            trans += 250.0 + 40.0 * (rh_sp - max_span)
+                            trans += min(260.0, 120.0 + 20.0 * (rh_sp - max_span))
                     if held_lh_p and lh_p:
                         comb_lh = held_lh_p + lh_p
                         if len(comb_lh) > max_fingers:
-                            trans += 250.0 * (len(comb_lh) - max_fingers)
+                            trans += min(260.0, 200.0 * (len(comb_lh) - max_fingers))
                         lh_sp = max(comb_lh) - min(comb_lh)
                         if lh_sp > max_span:
-                            trans += 250.0 + 40.0 * (lh_sp - max_span)
+                            trans += min(260.0, 120.0 + 20.0 * (lh_sp - max_span))
 
                 tot = dp_cost[g_idx - 1][pk] + base_local + trans
                 if tot < best_tot:

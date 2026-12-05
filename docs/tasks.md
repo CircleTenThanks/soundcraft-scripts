@@ -295,12 +295,30 @@
 ## フェーズ 23：MusicXML / 楽譜エクスポート画面（`musicxml_export`）の実装
 > 要件定義 第 2.2.1 節対応。制作フローの最終成果物として、確定済みテンポ・拍子・調・コード・左右手 MIDI から譜面ソフト（MuseScore / Dorico 等）互換の MusicXML を書き出す。
 
-- [ ] 譜面生成ライブラリ選定および MusicXML エクスポータ（`musicxml_exporter.py`）を実装する
+- [x] 譜面生成ライブラリ選定および MusicXML エクスポータ（`musicxml_exporter.py`）を実装する
   - Python 最新安定版ライブラリまたは軽量標準 XML 生成方式を選定（導入時は `uv` で最新安定版を確認）
   - 確定テンポマップ・拍子（`4/4` / `3/4` / `6/8`）・転調キー（調号）・コードネーム（`<harmony>`）・RH/LH 大譜表（ト音記号／ヘ音記号）・タイ・連符・`CC#64` ペダル表記を出力し、未分離トラック選択時は `hand_splitter.py` を共通利用して自動 RH/LH 分離にも対応する
-- [ ] MusicXML エクスポート UI（`MusicXmlExportView.qml` / `musicxml_bridge.py`）を実装し、`app.py` / `Main.qml` の `musicxml_export` 枠へ接続する
+- [x] MusicXML エクスポート UI（`MusicXmlExportView.qml` / `musicxml_bridge.py`）を実装し、`app.py` / `Main.qml` の `musicxml_export` 枠へ接続する
   - RH/LH トラック選択、コードソース選択（SoundCraft マーカー / `cache/chords_*.json` / `cache/chord_autosave.json`）、譜面タイトル・作曲者・最小音価量子化設定、出力先ダイアログ（既定 `work/`）、小節プレビュー要約、および `state/musicxml_export.json` 状態復元を実装する
-- [ ] `NEXT_MENU_MAP` 導線連携（`arrange_gen` / `split` / `chord` → `musicxml_export`）、XML 構造・大譜表・転調/コード/ペダル出力テスト、および `./scripts/lint.sh --check` 通過を確認する
+- [x] `NEXT_MENU_MAP` 導線連携（`arrange_gen` / `split` / `chord` → `musicxml_export`）、XML 構造・大譜表・転調/コード/ペダル出力テスト、および `./scripts/lint.sh --check` 通過を確認する
+
+---
+
+## フェーズ 23.5：ピアノ浄書品質改善（`docs/piano-engraving-rules.md` 第 11 節対応）
+> [piano-engraving-rules.md](file:///Users/makio/Git/CircleTenThanks/soundcraft-scripts/docs/piano-engraving-rules.md#L110-L157) の確定方針に基づき、MuseScore 3 実譜面で確認された宙ぶらりんタイ・上加線過多・過密和音を解消する。
+
+- [x] 宙ぶらりんタイ根絶と単一声部整理・小節全休符・拍境界タイ分割を実装する
+  - 次オンセットによる切り詰め後の終端位置で `tie_start` を再判定し、他音・休符を飛び越えるタイを禁止する（長音と動きの重なりは単一声部で切り詰め＋`CC#64` ペダル表現へ委ねる）
+  - 空小節は拍子に関わらず `<rest measure="yes"/>` とし、4/4 中央（2〜3拍目間）を跨ぐ不自然な長音・付点音は拍境界でタイ分割する
+- [x] 小節途中での音部記号切替およびクロススタッフ／再配分による加線過多解消を実装する
+  - 1 小節内で低音ベース後に高音域（`C4` 以上）が続く場合、拍境界で `<clef number="2">` を `G2` へ切り替え（低音復帰で `F4` へ戻す）
+  - 右手に空きがある中〜高音域左手音型は右手へ再配分または `<staff>1</staff>` で出力し、6〜15 本の加線過多を解消する
+- [x] 演奏可能性基準（片手 4〜5 音・通常 12 半音目標／最大 14 半音・両手合計 8 音目標）を強化する
+- [x] 第 2 回実譜面確認に基づく追加浄書改善（`docs/piano-engraving-rules.md` 第 11.4 節）を実施する
+  - 左右手逆転（`< C3` の右手混入 / `>= G5`・高音和音の左手混入）を `hand_splitter.py`（レジスタペナルティ強化）＋ `_enforce_playable_hands`（反逆転サニティパス）で根絶する
+  - `_flatten_single_voice_notes` で同一オンセット構成音の終端を統一し、休符直前のタイ不整合（`before_rest`）をゼロにする
+  - 小節頭に前小節からのタイ継続音がある場合は `clef` / `8va` / `8vb` の開始・解除を保留し、かつ `8va` 発動閾値を上加線 4 本付近（`F6 = 89` 以上）へ引き上げる
+- [x] 宙ぶらりんタイ 0 件・音価厳密一致・運指上限・加線削減の自動テストおよび `./scripts/lint.sh --check` 通過を確認する
 
 ---
 
