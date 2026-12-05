@@ -16,6 +16,7 @@ ApplicationWindow {
     property var currentNextMenus: []
     property bool sidebarVisible: true
 
+    required property var analyticsBridge
     required property var arrangeBridge
     required property var bridge
     required property var chordBridge
@@ -43,7 +44,8 @@ ApplicationWindow {
             "arrange_gen": 9,
             "melody_bass": 10,
             "velocity_apply": 11,
-            "musicxml_export": 12
+            "musicxml_export": 12,
+            "log_analytics": 13
         };
         const items = window.bridge.menuItems || [];
         let found = null;
@@ -66,7 +68,7 @@ ApplicationWindow {
         if (stackMap[menuId] !== undefined) {
             window.activeStackIndex = stackMap[menuId];
         } else {
-            window.activeStackIndex = 13;
+            window.activeStackIndex = 14;
         }
         if (menuId === "tempo") {
             window.tempoBridge.refreshTracks();
@@ -90,6 +92,8 @@ ApplicationWindow {
             window.velocityBridge.refreshTracks();
         } else if (menuId === "musicxml_export") {
             window.musicXmlBridge.refreshTracks();
+        } else if (menuId === "log_analytics") {
+            window.analyticsBridge.refreshStats();
         }
     }
 
@@ -663,6 +667,10 @@ ApplicationWindow {
 
                     MusicXmlExportView {
                         musicXmlBridge: window.musicXmlBridge
+                    }
+
+                    LogAnalyticsView {
+                        analyticsBridge: window.analyticsBridge
                     }
 
                     PlaceholderView {

@@ -14,6 +14,7 @@ from scripts.common.qml_host import run_qml_app
 from scripts.common.session_logger import SessionLogger
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import clear_ui_state, get_ui_section, update_ui_section
+from scripts.project_importer.analytics_bridge import LogAnalyticsBridge
 from scripts.project_importer.arrange_bridge import ArrangeGeneratorBridge
 from scripts.project_importer.chord_bridge import ChordAnalysisBridge
 from scripts.project_importer.dataset_bridge import DatasetBridge
@@ -308,11 +309,10 @@ MENU_CATALOG: list[dict[str, Any]] = [
         "category": "6. システム・運用分析",
         "title": "操作ログ・検索ワード統計ビューア",
         "description": (
-            "logs/ に蓄積された UI 操作頻度・メニュー検索ワード・エラー傾向を"
-            "集計可視化します（実装予定）。"
+            "logs/ に蓄積された UI 操作頻度・メニュー検索ワード・エラー傾向を集計可視化します。"
         ),
         "tags": ["ログ", "統計", "検索ワード", "使用頻度", "エラー解析", "分析"],
-        "planned": True,
+        "planned": False,
     },
 ]
 
@@ -1256,6 +1256,11 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
     )
+    analytics_bridge = LogAnalyticsBridge(
+        log_callback=bridge._append_log,
+        ui_log_callback=bridge.logUiAction,
+        menu_items=MENU_CATALOG,
+    )
     bridge.registerStartupTasks(
         [
             ("テンポ解析の音声波形を復元中...", tempo_bridge.restoreDeferredState),
@@ -1278,6 +1283,7 @@ def main() -> int:
             "melodyBassBridge": melody_bass_bridge,
             "velocityBridge": velocity_bridge,
             "musicXmlBridge": musicxml_bridge,
+            "analyticsBridge": analytics_bridge,
         },
         app_name="SoundCraft Project Importer",
     )

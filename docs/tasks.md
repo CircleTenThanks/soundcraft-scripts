@@ -325,11 +325,31 @@
 ## フェーズ 24：操作ログ・検索ワード統計ビューア（`log_analytics`）の実装
 > 要件定義 第 2.2.1 節および 第 2.5 節対応。定期的な UI・検索タグ見直しをアプリ内で即座に集計・確認できるようにする。
 
-- [ ] `scripts/common/session_logger.py` の集計機能を拡張する（専用パーサーを別実装せず共通基盤へ一元化）
+- [x] `scripts/common/session_logger.py` の集計機能を拡張する（専用パーサーを別実装せず共通基盤へ一元化）
   - 既存の `summarize_ui_usage` を拡張し、`logs/`（`.jsonl` / `.jsonl.gz` / `.log` / `.log.gz`）から画面別・ボタン別の使用頻度、**`menu_search`（ヒット 0 件ワード・検索直後の選択メニュー遷移）**、エラー発生時の直前操作コンテキストを集計できるようにする
-- [ ] 統計ビューア UI（`LogAnalyticsView.qml` / `analytics_bridge.py`）を実装し、`app.py` / `Main.qml` の `log_analytics` 枠へ接続する
+- [x] 統計ビューア UI（`LogAnalyticsView.qml` / `analytics_bridge.py`）を実装し、`app.py` / `Main.qml` の `log_analytics` 枠へ接続する
   - セッション期間フィルタ、機能/ボタン別使用頻度ランキング、未ヒット検索ワード一覧（追加候補タグ提案付き）、エラーログ抜粋表示、および `docs/tasks.md` 運用見直し欄向けの Markdown レポートコピー出力を実装する（`state/log_analytics.json` 復元対応）
-- [ ] `.jsonl` / `.gz` 混在ログ集計テスト・QML ロード検証・`./scripts/lint.sh --check` 通過を確認する
+- [x] `.jsonl` / `.gz` 混在ログ集計テスト・QML ロード検証・`./scripts/lint.sh --check` 通過を確認する
+
+---
+
+## フェーズ 25：標準ピアノ浄書規則の高度化・未実装項目対応（`docs/piano-engraving-rules.md` 準拠）
+> [piano-engraving-rules.md](file:///Users/makio/Git/CircleTenThanks/soundcraft-scripts/docs/piano-engraving-rules.md) における「未実装・拡張候補」「一部実装」項目を段階的に実装し、商用浄書レベルの視認性・理論的正確さを実現する。
+
+- [ ] 異名同音スペリング高度化と親切臨時記号を実装する（第 6.2 節・第 6.3 節）
+  - 調号の `#`/`b` 一括綴りから拡張し、各調の構成音（`F# major` の `E#`、`Gb major` の `Cb` 等）および直前コード構成音・経過進行（上行 `#`/下行 `b`）に基づくコンテキスト依存の異名同音スペリングを実装する
+  - 前小節で臨時記号が付いた同音高が次小節に現れた際に、`<accidental cautionary="yes">natural</accidental>` 等の親切臨時記号を自動付与する
+- [ ] `<beam>` タグの明示的出力と連桁グループ化を実装する（第 5.4 節）
+  - レンダラ依存を排除し、`4/4`（拍単位／1-2拍・3-4拍単位）および `6/8`（付点4分＝8分3個単位）等の拍子規則に沿った `<beam number="...">begin/continue/end</beam>` を出力する
+- [ ] `8vb` 側の単発跳躍過剰適用防止と `CC#64` ペダル連携強化を実装する（第 3.3 節・第 4.4 節）
+  - `8va` と同様に `8vb` でも 1〜2 音の瞬間的低音跳躍には付与せず、一定拍数・音数以上の低音パッセージにのみ適用する
+  - `CC#64` イベントが存在しない素材での長音切り詰め時における自動ペダル補完や離鍵タイミング整合を改善する
+- [ ] クロススタッフ記譜および対位法的多声部（`voice 2` / `voice 6`）・声部交差視認性を実装する（第 1.2 節・第 2.3 節・第 7.2 節）
+  - 中音域で左右手をまたぐアルペジオ／伴奏音型に対し、音部記号切替に代わる `<staff>1/2</staff>` 混在のクロススタッフ連桁を出力する
+  - 保続音＋動きの単一声部方針を基本としつつ、明らかな独立対位法・声部交差箇所で `voice 2` / `voice 6` を安全に活用できるオプションを検討・実装する
+- [ ] MIDI ベロシティに基づく強弱記号・スラー自動推定を実装する（第 9.3 節）
+  - ベロシティ推移から `pp`〜`ff`・`<wedge>`（cresc./dim.）およびフレーズ境界に応じた `<slur type="start/stop"/>` を推定出力する
+- [ ] 各拡張機能の出力検証テストおよび `./scripts/lint.sh --check` 通過を確認する
 
 ---
 
