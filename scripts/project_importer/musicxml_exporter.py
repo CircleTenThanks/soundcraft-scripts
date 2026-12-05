@@ -15,6 +15,16 @@ from scripts.common.midi_utils import (
     parse_tempo_events_from_session,
 )
 from scripts.common.soundcraft_client import SoundCraftClient
+from scripts.project_importer.engraving_theory import (
+    DynamicExpressionPlan,
+    MeasureAccidentalTracker,
+    compute_beam_tags_for_sequence,
+    estimate_dynamics_and_wedges,
+    estimate_phrase_slurs,
+    spell_midi_pitch,
+    split_contrapuntal_measure_voices,
+    synthesize_missing_pedals,
+)
 from scripts.project_importer.hand_splitter import (
     HandNote,
     fetch_track_notes_for_split,
@@ -653,6 +663,58 @@ def _flatten_single_voice_notes(
     return flattened
 
 
+def _snap_awkward_durations(
+    notes: list[tuple[int, int, int, int]],
+    measure_bounds: list[tuple[int, int]],
+) -> list[tuple[int, int, int, int]]:
+    """離鍵揺れによる微小な小節線はみ出し(<=12div)や休符前+12端数二重タイを標準音価へ丸める。"""
+    if not notes or not measure_bounds:
+        return notes
+    by_onset: dict[int, list[tuple[int, int, int, int]]] = {}
+    for item in notes:
+        by_onset.setdefault(item[0], []).append(item)
+    onsets = sorted(by_onset)
+
+    def _measure_of(t: int) -> tuple[int, int] | None:
+        for ms, me in measure_bounds:
+            if ms <= t < me:
+                return ms, me
+        return None
+
+    out: list[tuple[int, int, int, int]] = []
+    for idx, onset in enumerate(onsets):
+        items = by_onset[onset]
+        cur_e = min(it[1] for it in items)
+        next_onset = onsets[idx + 1] if idx + 1 < len(onsets) else None
+        dur = cur_e - onset
+        mb = _measure_of(onset)
+        new_e = cur_e
+        if mb is not None:
+            _ms, me = mb
+            # 1. 小節線を <= 12 div だけ跨ぐ離鍵オーバーハングを小節末で切る
+            if (
+                dur >= DIVISIONS_PER_QUARTER
+                and me < cur_e <= me + 12
+                or (
+                    dur >= 72
+                    and cur_e < me
+                    and (me - cur_e) <= 12
+                    and (next_onset is None or next_onset >= me)
+                )
+            ):
+                new_e = me
+            # 3. 休符前の長音 +12 端数タイ (84=72+12, 108=96+12, 156=144+12) を単一音価へ丸める
+            elif (next_onset is None or cur_e < next_onset) and dur in {84, 108, 156}:
+                new_e = cur_e - 12
+        if next_onset is not None:
+            new_e = min(new_e, next_onset)
+        if new_e <= onset:
+            new_e = cur_e
+        for s_div, _e, pitch, vel in items:
+            out.append((s_div, new_e, pitch, vel))
+    return out
+
+
 def _append_octave_shift(
     parent: ET.Element, *, staff_num: int, shift_type: str, number: int
 ) -> None:
@@ -692,6 +754,31 @@ def _should_start_8va_at(
     return (high_end - t0) >= DIVISIONS_PER_QUARTER or high_count >= 2
 
 
+def _should_start_8vb_at(
+    onsets: list[int],
+    by_onset: dict[int, list[tuple[int, int, int]]],
+    start_idx: int,
+) -> bool:
+    """指定オンセットから下加線付近以上の低音パッセージ (C2-/C3-) が連続するか判定する。"""
+    if start_idx >= len(onsets):
+        return False
+    t0 = onsets[start_idx]
+    ps0 = [it[1] for it in by_onset[t0]]
+    if not ps0 or min(ps0) > 36 or max(ps0) > 48:
+        return False
+    low_end = t0
+    low_count = 0
+    for t_k in onsets[start_idx:]:
+        items = by_onset[t_k]
+        ps = [it[1] for it in items]
+        if min(ps) <= 38 and max(ps) <= 52:
+            low_end = max(low_end, t_k + min(it[0] for it in items))
+            low_count += 1
+        else:
+            break
+    return (low_end - t0) >= DIVISIONS_PER_QUARTER or low_count >= 2
+
+
 def _decompose_duration(dur_div: int) -> list[tuple[int, str, bool, int, int]]:
     """任意の divisions 長さを標準音価・付点・連符の組み合わせへ分解する。"""
     rem = max(1, int(dur_div))
@@ -728,7 +815,7 @@ def fetch_cc64_pedal_events(client: SoundCraftClient, track_id: int) -> list[Ped
             tick = int(ev.get("tick", ev.get("at", 0)))
             val = int(ev.get("value", ev.get("val", 0)))
             out.append(PedalEvent(tick=max(0, tick), is_down=(val >= 64)))
-    out.sort(key=lambda p: p.tick)
+    out.sort(key=lambda p: (p.tick, 0 if not p.is_down else 1))
     return out
 
 
@@ -821,15 +908,67 @@ def extract_chord_events_from_session(session: dict[str, Any]) -> list[ChordEven
     return out
 
 
-def _append_pitch_element(parent: ET.Element, midi_pitch: int, prefer_flat: bool) -> None:
-    spell = _NOTE_SPELL_FLAT if prefer_flat else _NOTE_SPELL_SHARP
-    step, alter = spell[int(midi_pitch) % 12]
-    octave = (int(midi_pitch) // 12) - 1
+def _append_pitch_element(
+    parent: ET.Element,
+    midi_pitch: int,
+    prefer_flat: bool,
+    *,
+    fifths: int | None = None,
+    chord_name: str = "",
+    melody_direction: int = 0,
+    acc_tracker: MeasureAccidentalTracker | None = None,
+    is_tie_stop: bool = False,
+    forced_spell: tuple[str, int, int] | None = None,
+) -> tuple[str | None, bool, tuple[str, int, int]]:
+    """調号・コード構成音・進行方向に応じた pitch を付与し、臨時記号情報と選択スペルを返す。"""
+    if forced_spell is not None:
+        step, alter, octave = forced_spell
+    elif fifths is not None:
+        step, alter, octave = spell_midi_pitch(
+            midi_pitch,
+            fifths=fifths,
+            chord_name=chord_name,
+            melody_direction=melody_direction,
+        )
+    else:
+        spell = _NOTE_SPELL_FLAT if prefer_flat else _NOTE_SPELL_SHARP
+        step, alter = spell[int(midi_pitch) % 12]
+        octave = (int(midi_pitch) // 12) - 1
     pitch_el = ET.SubElement(parent, "pitch")
     ET.SubElement(pitch_el, "step").text = step
     if alter != 0:
         ET.SubElement(pitch_el, "alter").text = str(alter)
     ET.SubElement(pitch_el, "octave").text = str(octave)
+    chosen = (step, alter, octave)
+    if acc_tracker is not None:
+        acc_text, acc_caut = acc_tracker.check_note(octave, step, alter, is_tie_stop=is_tie_stop)
+        return acc_text, acc_caut, chosen
+    return None, False, chosen
+
+
+def _append_accidental_element(parent: ET.Element, acc_text: str | None, cautionary: bool) -> None:
+    if not acc_text:
+        return
+    attrs: dict[str, str] = {}
+    if cautionary:
+        attrs["cautionary"] = "yes"
+        attrs["parentheses"] = "yes"
+    ET.SubElement(parent, "accidental", **attrs).text = acc_text
+
+
+def _append_dynamics_direction(parent: ET.Element, dyn: str, *, staff_num: int = 1) -> None:
+    direction = ET.SubElement(parent, "direction", placement="below")
+    dtype = ET.SubElement(direction, "direction-type")
+    dyns = ET.SubElement(dtype, "dynamics")
+    ET.SubElement(dyns, dyn)
+    ET.SubElement(direction, "staff").text = str(staff_num)
+
+
+def _append_wedge_direction(parent: ET.Element, wedge_type: str, *, staff_num: int = 1) -> None:
+    direction = ET.SubElement(parent, "direction", placement="below")
+    dtype = ET.SubElement(direction, "direction-type")
+    ET.SubElement(dtype, "wedge", type=wedge_type, number="1")
+    ET.SubElement(direction, "staff").text = str(staff_num)
 
 
 def _append_harmony_element(parent: ET.Element, chord_name: str, *, offset_div: int = 0) -> None:
@@ -884,14 +1023,18 @@ def _emit_rest_sequence(
     dur_div: int,
     staff_num: int,
     tuplet_state: list[int] | None = None,  # [remaining_in_tuplet]
+    voice_str: str | None = None,
+    beam_slots: list[tuple[ET.Element, dict[str, object]]] | None = None,
+    cursor_in_bar: int = 0,
 ) -> None:
     """指定 divisions 長の休符列を出力する。"""
-    voice_str = "1" if staff_num == 1 else "5"
+    v_str = voice_str or ("1" if staff_num == 1 else "5")
+    cur_pos = cursor_in_bar
     for r_dur, r_type, r_dot, r_norm, r_act in _decompose_duration(dur_div):
         n_el = ET.SubElement(measure_el, "note")
         ET.SubElement(n_el, "rest")
         ET.SubElement(n_el, "duration").text = str(r_dur)
-        ET.SubElement(n_el, "voice").text = voice_str
+        ET.SubElement(n_el, "voice").text = v_str
         ET.SubElement(n_el, "type").text = r_type
         if r_dot:
             ET.SubElement(n_el, "dot")
@@ -900,6 +1043,20 @@ def _emit_rest_sequence(
             ET.SubElement(tm, "actual-notes").text = str(r_act)
             ET.SubElement(tm, "normal-notes").text = str(r_norm)
         ET.SubElement(n_el, "staff").text = str(staff_num)
+        if beam_slots is not None:
+            beam_slots.append(
+                (
+                    n_el,
+                    {
+                        "pos": cur_pos,
+                        "dur": r_dur,
+                        "type": r_type,
+                        "is_rest": True,
+                        "break_before": True,
+                    },
+                )
+            )
+        cur_pos += r_dur
         if tuplet_state is not None and r_act != r_norm:
             notations = ET.SubElement(n_el, "notations")
             if tuplet_state[0] <= 0:
@@ -925,8 +1082,22 @@ def _emit_staff_measure_content(
     grace_by_div: dict[int, list[int]] | None = None,
     initial_lh_clef: str = "F",
     initial_octave_shift: bool = False,
+    voice_str_override: str | None = None,
+    stem_direction: str = "",
+    beats: int = 4,
+    beat_type: int = 4,
+    fifths: int = 0,
+    chord_timeline: list[tuple[int, str]] | None = None,
+    acc_tracker: MeasureAccidentalTracker | None = None,
+    dyn_plan: DynamicExpressionPlan | None = None,
+    slur_starts: set[int] | None = None,
+    slur_stops: set[int] | None = None,
+    active_wedge: list[bool] | None = None,
+    counterpart_notes: list[tuple[int, int, int, int]] | None = None,
+    allow_midbar_switches: bool = True,
+    tie_spell_cache: dict[tuple[str, int], tuple[str, int, int]] | None = None,
 ) -> tuple[str, bool]:
-    """1 小節分の指定段 (Staff 1=RH / Staff 2=LH) の音符・和音・タイ・休符を出力する。"""
+    """1 小節分の指定声部 (Staff 1=RH / Staff 2=LH) の音符・和音・タイ・連桁・休符を出力する。"""
     m_end_div = m_start_div + m_len_div
     triplet_beats_in_m: set[int] = set()
     for s_div, e_div, _p, _v in notes:
@@ -954,10 +1125,11 @@ def _emit_staff_measure_content(
                 b_bound = (b + 1) * DIVISIONS_PER_QUARTER
                 if b in triplet_beats_in_m or (b + 1) in triplet_beats_in_m:
                     split_points.append(b_bound)
-        # 4/4 拍子の2〜3拍目境界 (Imaginary Barline) を跨ぐ不自然音はタイ分割する
+        # 4/4 拍子の2〜3拍目境界 (Imaginary Barline) を跨ぐ 1 拍超の長音のみタイ分割する
         if (
             mid_bar > 0
             and clamped_s < mid_bar < clamped_e
+            and (clamped_e - clamped_s) > DIVISIONS_PER_QUARTER
             and not (clamped_s == m_start_div and (clamped_e - clamped_s) in {144, 192})
         ):
             split_points.append(mid_bar)
@@ -973,14 +1145,27 @@ def _emit_staff_measure_content(
             )
 
     pedal_idx = 0
-    pedals = sorted(pedals_in_measure or [], key=lambda p: p[0])
+    pedals = sorted(pedals_in_measure or [], key=lambda p: (p[0], 0 if not p[1] else 1))
     chord_idx = 0
     chords = sorted(chords_in_measure or [], key=lambda c: c[0])
     cursor = m_start_div
-    voice_str = "1" if staff_num == 1 else "5"
+    voice_str = voice_str_override or ("1" if staff_num == 1 else "5")
     tuplet_state = [0]
     cur_clef = initial_lh_clef
     cur_oct = initial_octave_shift
+    beam_slots: list[tuple[ET.Element, dict[str, object]]] = []
+    spell_cache = tie_spell_cache if tie_spell_cache is not None else {}
+    timeline = chord_timeline or chords
+    tl_idx = 0
+    active_chord_name = ""
+
+    def active_chord_at(pos_div: int) -> str:
+        nonlocal tl_idx, active_chord_name
+        while tl_idx < len(timeline) and timeline[tl_idx][0] <= pos_div:
+            if timeline[tl_idx][1]:
+                active_chord_name = timeline[tl_idx][1]
+            tl_idx += 1
+        return active_chord_name
 
     def flush_pedals_up_to(target_div: int) -> None:
         nonlocal pedal_idx
@@ -1005,6 +1190,9 @@ def _emit_staff_measure_content(
                     dur_div=c_div - cur,
                     staff_num=staff_num,
                     tuplet_state=tuplet_state,
+                    voice_str=voice_str,
+                    beam_slots=beam_slots,
+                    cursor_in_bar=cur - m_start_div,
                 )
                 cur = c_div
             flush_chords_up_to(cur, ref_cursor=cur)
@@ -1014,6 +1202,9 @@ def _emit_staff_measure_content(
                 dur_div=to_div - cur,
                 staff_num=staff_num,
                 tuplet_state=tuplet_state,
+                voice_str=voice_str,
+                beam_slots=beam_slots,
+                cursor_in_bar=cur - m_start_div,
             )
 
     onsets = sorted(by_onset)
@@ -1026,6 +1217,10 @@ def _emit_staff_measure_content(
         ET.SubElement(n_el, "voice").text = voice_str
         ET.SubElement(n_el, "staff").text = str(staff_num)
         return cur_clef, cur_oct
+
+    # 前後オンセット間の旋律進行方向（経過音スペリング用）
+    prev_top_pitch: int | None = None
+    has_low_bass_in_m = any(min(it[1] for it in by_onset[t_k]) < 52 for t_k in onsets)
 
     for i, onset in enumerate(onsets):
         if onset < cursor:
@@ -1040,20 +1235,22 @@ def _emit_staff_measure_content(
         cur_pitches = [item[1] for item in by_onset[onset]]
         cur_min = min(cur_pitches)
         cur_max = max(cur_pitches)
+        did_notation_break = False
 
         # Staff 1 の小節途中 8va 自動開始・終了
-        if staff_num == 1 and i > 0 and not cur_tie_in:
+        if allow_midbar_switches and staff_num == 1 and i > 0 and not cur_tie_in:
             if not cur_oct and _should_start_8va_at(onsets, by_onset, i):
                 _append_octave_shift(measure_el, staff_num=1, shift_type="down", number=1)
                 cur_oct = True
+                did_notation_break = True
             elif cur_oct and (cur_min < 72 or cur_max < 86):
                 _append_octave_shift(measure_el, staff_num=1, shift_type="stop", number=1)
                 cur_oct = False
+                did_notation_break = True
 
-        # Staff 2 の小節途中での音部記号自動切替 (低音ベース後に高音域へ跳躍する区間等)
-        if staff_num == 2 and i > 0 and not cur_tie_in:
+        # Staff 2 の小節途中での音部記号・8vb 自動切替
+        if allow_midbar_switches and staff_num == 2 and i > 0 and not cur_tie_in:
             if cur_clef == "F" and cur_min >= 57 and cur_max >= 64:
-                # 1拍(48div)以上高音域が続くか、あるいは上加線4本超(>=67)なら小節内切替
                 high_span_end = onset
                 for t_k in onsets[i:]:
                     ps = [it[1] for it in by_onset[t_k]]
@@ -1070,32 +1267,105 @@ def _emit_staff_measure_content(
                     ET.SubElement(c2_mid, "sign").text = "G"
                     ET.SubElement(c2_mid, "line").text = "2"
                     cur_clef = "G"
+                    did_notation_break = True
             elif cur_clef == "G" and (cur_min < 52 or cur_max < 60):
                 attr_mid = ET.SubElement(measure_el, "attributes")
                 c2_mid = ET.SubElement(attr_mid, "clef", number="2")
                 ET.SubElement(c2_mid, "sign").text = "F"
                 ET.SubElement(c2_mid, "line").text = "4"
                 cur_clef = "F"
+                did_notation_break = True
+            if cur_clef == "F":
+                if not cur_oct and _should_start_8vb_at(onsets, by_onset, i):
+                    _append_octave_shift(measure_el, staff_num=2, shift_type="up", number=2)
+                    cur_oct = True
+                    did_notation_break = True
+                elif cur_oct and (cur_max > 52 or cur_min > 38):
+                    _append_octave_shift(measure_el, staff_num=2, shift_type="stop", number=2)
+                    cur_oct = False
+                    did_notation_break = True
 
-        flush_pedals_up_to(onset)
-        flush_chords_up_to(onset, ref_cursor=onset)
-        if grace_by_div and onset in grace_by_div:
-            for g_pitch in grace_by_div[onset]:
-                g_el = ET.SubElement(measure_el, "note")
-                ET.SubElement(g_el, "grace", slash="yes")
-                _append_pitch_element(g_el, g_pitch, prefer_flat)
-                ET.SubElement(g_el, "voice").text = voice_str
-                ET.SubElement(g_el, "type").text = "eighth"
-                ET.SubElement(g_el, "staff").text = str(staff_num)
-
+        # クロススタッフ: ヘ音記号中の瞬間的 C4〜D5 上行アルペジオを上段へ送る
         next_limit = onsets[i + 1] if i + 1 < len(onsets) else m_end_div
         max_allowed = max(1, next_limit - onset)
         chord_items = sorted(by_onset[onset], key=lambda x: x[1])
         chord_dur = min(max_allowed, min(item[0] for item in chord_items))
+
+        note_staff = staff_num
+        if (
+            staff_num == 2
+            and voice_str == "5"
+            and cur_clef == "F"
+            and not cur_oct
+            and not cur_tie_in
+            and not any(it[2] != 0 for it in chord_items)
+            and has_low_bass_in_m
+            and cur_min >= 60
+            and cur_max <= 74
+            and chord_dur <= DIVISIONS_PER_QUARTER
+        ):
+            rh_conflict = any(
+                cs < onset + chord_dur and ce > onset and cp <= cur_max + 2
+                for cs, ce, cp, _cv in (counterpart_notes or [])
+            )
+            if not rh_conflict:
+                note_staff = 1
+
+        flush_pedals_up_to(onset)
+        flush_chords_up_to(onset, ref_cursor=onset)
+        cur_chord_name = active_chord_at(onset)
+
+        # 強弱・クレッシェンド開始出力 (主声部 voice 1 のみ)
+        if dyn_plan is not None and voice_str == "1":
+            if onset in dyn_plan.dynamics_by_div:
+                _append_dynamics_direction(measure_el, dyn_plan.dynamics_by_div[onset], staff_num=1)
+            if (
+                onset in dyn_plan.wedge_starts_by_div
+                and active_wedge is not None
+                and not active_wedge[0]
+            ):
+                _append_wedge_direction(
+                    measure_el, dyn_plan.wedge_starts_by_div[onset], staff_num=1
+                )
+                active_wedge[0] = True
+
+        mel_dir = 0
+        if prev_top_pitch is not None:
+            if cur_max > prev_top_pitch:
+                mel_dir = 1
+            elif cur_max < prev_top_pitch:
+                mel_dir = -1
+        elif i + 1 < len(onsets):
+            nxt_max = max(it[1] for it in by_onset[onsets[i + 1]])
+            if nxt_max > cur_max:
+                mel_dir = 1
+            elif nxt_max < cur_max:
+                mel_dir = -1
+
+        if grace_by_div and onset in grace_by_div:
+            for g_pitch in grace_by_div[onset]:
+                g_el = ET.SubElement(measure_el, "note")
+                ET.SubElement(g_el, "grace", slash="yes")
+                g_acc, g_caut, _g_sp = _append_pitch_element(
+                    g_el,
+                    g_pitch,
+                    prefer_flat,
+                    fifths=fifths,
+                    chord_name=cur_chord_name,
+                    melody_direction=mel_dir,
+                    acc_tracker=acc_tracker,
+                    is_tie_stop=False,
+                )
+                ET.SubElement(g_el, "voice").text = voice_str
+                ET.SubElement(g_el, "type").text = "eighth"
+                _append_accidental_element(g_el, g_acc, g_caut)
+                ET.SubElement(g_el, "staff").text = str(note_staff)
+
         parts = _decompose_duration(chord_dur)
         # この音符が鳴っている途中でコードが変わる場合は offset 付きで配置する
         flush_chords_up_to(onset + chord_dur - 1, ref_cursor=onset)
 
+        cur_part_pos = onset - m_start_div
         for p_idx, (p_dur, p_type, p_dot, p_norm, p_act) in enumerate(parts):
             is_first_part = p_idx == 0
             is_last_part = p_idx == len(parts) - 1
@@ -1113,11 +1383,27 @@ def _emit_staff_measure_content(
                 n_el = ET.SubElement(measure_el, "note")
                 if idx > 0:
                     ET.SubElement(n_el, "chord")
-                _append_pitch_element(n_el, pitch, prefer_flat)
-                ET.SubElement(n_el, "duration").text = str(p_dur)
-
                 need_stop = (not is_first_part) or bool(orig_tie & 2)
                 need_start = (not is_last_part) or bool(orig_tie & 1)
+                tie_key = (voice_str, pitch)
+                forced_sp = spell_cache.get(tie_key) if need_stop else None
+                acc_text, acc_caut, chosen_sp = _append_pitch_element(
+                    n_el,
+                    pitch,
+                    prefer_flat,
+                    fifths=fifths,
+                    chord_name=cur_chord_name,
+                    melody_direction=mel_dir,
+                    acc_tracker=acc_tracker,
+                    is_tie_stop=need_stop,
+                    forced_spell=forced_sp,
+                )
+                if need_start:
+                    spell_cache[tie_key] = chosen_sp
+                else:
+                    spell_cache.pop(tie_key, None)
+                ET.SubElement(n_el, "duration").text = str(p_dur)
+
                 if need_stop:
                     ET.SubElement(n_el, "tie", type="stop")
                 if need_start:
@@ -1126,23 +1412,60 @@ def _emit_staff_measure_content(
                 ET.SubElement(n_el, "type").text = p_type
                 if p_dot:
                     ET.SubElement(n_el, "dot")
+                _append_accidental_element(n_el, acc_text, acc_caut)
                 if p_act != p_norm:
                     tm = ET.SubElement(n_el, "time-modification")
                     ET.SubElement(tm, "actual-notes").text = str(p_act)
                     ET.SubElement(tm, "normal-notes").text = str(p_norm)
-                ET.SubElement(n_el, "staff").text = str(staff_num)
+                if stem_direction:
+                    ET.SubElement(n_el, "stem").text = stem_direction
+                elif note_staff != staff_num:
+                    ET.SubElement(n_el, "stem").text = "down"
+                ET.SubElement(n_el, "staff").text = str(note_staff)
+
+                if idx == 0:
+                    beam_slots.append(
+                        (
+                            n_el,
+                            {
+                                "pos": cur_part_pos,
+                                "dur": p_dur,
+                                "type": p_type,
+                                "is_rest": False,
+                                "break_before": did_notation_break and is_first_part,
+                            },
+                        )
+                    )
+
                 note_exprs = (
                     expr_by_key.get((onset, pitch), set())
                     if (expr_by_key and is_first_part)
                     else set()
                 )
+                need_slur_stop = (
+                    idx == 0 and is_last_part and slur_stops is not None and onset in slur_stops
+                )
+                need_slur_start = (
+                    idx == 0 and is_first_part and slur_starts is not None and onset in slur_starts
+                )
                 need_tup = idx == 0 and (t_start_here or t_stop_here)
-                if need_stop or need_start or need_tup or note_exprs:
+                if (
+                    need_stop
+                    or need_start
+                    or need_slur_stop
+                    or need_slur_start
+                    or need_tup
+                    or note_exprs
+                ):
                     notations = ET.SubElement(n_el, "notations")
                     if need_stop:
                         ET.SubElement(notations, "tied", type="stop")
                     if need_start:
                         ET.SubElement(notations, "tied", type="start")
+                    if need_slur_stop:
+                        ET.SubElement(notations, "slur", type="stop", number="1")
+                    if need_slur_start:
+                        ET.SubElement(notations, "slur", type="start", number="1")
                     if idx == 0 and t_start_here:
                         ET.SubElement(notations, "tuplet", type="start", bracket="yes")
                     if idx == 0 and t_stop_here:
@@ -1176,13 +1499,87 @@ def _emit_staff_measure_content(
                         ET.SubElement(notations, "arpeggiate", direction="up")
                     elif "arp_down" in note_exprs:
                         ET.SubElement(notations, "arpeggiate", direction="down")
+            cur_part_pos += p_dur
+
+        if (
+            dyn_plan is not None
+            and voice_str == "1"
+            and onset in dyn_plan.wedge_stops_at_div
+            and active_wedge is not None
+            and active_wedge[0]
+        ):
+            _append_wedge_direction(measure_el, "stop", staff_num=1)
+            active_wedge[0] = False
+
+        prev_top_pitch = cur_max
         cursor = onset + chord_dur
 
     flush_pedals_up_to(m_end_div)
     if cursor < m_end_div:
         emit_rest_with_chords(cursor, m_end_div)
     flush_chords_up_to(m_end_div - 1, ref_cursor=m_end_div)
+
+    # 明示的 <beam> タグを DTD 正順 (<staff> の後ろ・<notations> の前) へ挿入
+    if beam_slots:
+        beam_maps = compute_beam_tags_for_sequence(
+            [s[1] for s in beam_slots],
+            beats=beats,
+            beat_type=beat_type,
+        )
+        for (n_el, _meta), b_map in zip(beam_slots, beam_maps, strict=True):
+            if not b_map:
+                continue
+            children = list(n_el)
+            ins_idx = len(children)
+            for c_i, c_el in enumerate(children):
+                if c_el.tag == "notations":
+                    ins_idx = c_i
+                    break
+            for b_num, b_val in sorted(b_map.items()):
+                beam_el = ET.Element("beam", number=str(b_num))
+                beam_el.text = b_val
+                n_el.insert(ins_idx, beam_el)
+                ins_idx += 1
+
     return cur_clef, cur_oct
+
+
+def _filter_valid_slurs(
+    raw_starts: set[int],
+    raw_stops: set[int],
+    valid_onsets_ordered: list[int],
+    poly_measures: set[int],
+    measure_ranges: list[tuple[int, int]],
+) -> tuple[set[int], set[int]]:
+    """出力実在する単一声部オンセット上で 1 対 1 に閉じるスラーのみを確定する。"""
+    if not raw_starts or not raw_stops or not valid_onsets_ordered:
+        return set(), set()
+
+    def _m_idx_for(t: int) -> int:
+        for idx, (ms, me) in enumerate(measure_ranges, start=1):
+            if ms <= t < me:
+                return idx
+        return -1
+
+    valid_set = set(valid_onsets_ordered)
+    out_s: set[int] = set()
+    out_e: set[int] = set()
+    in_slur_start: int | None = None
+    for t in valid_onsets_ordered:
+        m_i = _m_idx_for(t)
+        if m_i in poly_measures:
+            in_slur_start = None
+            continue
+        if in_slur_start is not None and t in raw_stops and t > in_slur_start:
+            # 間に2声部小節を挟まないときだけ確定
+            s_m = _m_idx_for(in_slur_start)
+            if not any(pm in poly_measures for pm in range(s_m, m_i + 1)):
+                out_s.add(in_slur_start)
+                out_e.add(t)
+            in_slur_start = None
+        elif in_slur_start is None and t in raw_starts and t in valid_set:
+            in_slur_start = t
+    return out_s, out_e
 
 
 def build_musicxml_score(
@@ -1201,6 +1598,9 @@ def build_musicxml_score(
     allow_triplets: bool = True,
     split_pitch: int = 60,
     detect_expressions: bool = True,
+    enable_polyphony: bool = True,
+    auto_pedal_when_empty: bool = True,
+    auto_dynamics_slurs: bool = True,
 ) -> MusicXmlExportResult:
     """RH/LH ノートとテンポ・拍子・コード・ペダル情報から MusicXML ファイルを書き出す。"""
     out = Path(output_path).expanduser().resolve()
@@ -1246,9 +1646,9 @@ def build_musicxml_score(
 
     rh_q = _quantize_notes_beat_aware(rh_src, tpb, grid, allow_triplets=allow_triplets)
     lh_q = _quantize_notes_beat_aware(lh_src, tpb, grid, allow_triplets=allow_triplets)
-    rh_q, lh_q = _enforce_playable_hands(rh_q, lh_q)
-    rh_q = _flatten_single_voice_notes(rh_q)
-    lh_q = _flatten_single_voice_notes(lh_q)
+    rh_pre_flat, lh_pre_flat = _enforce_playable_hands(rh_q, lh_q)
+    rh_q = _flatten_single_voice_notes(rh_pre_flat)
+    lh_q = _flatten_single_voice_notes(lh_pre_flat)
 
     tempos_div = sorted(
         {
@@ -1268,8 +1668,20 @@ def build_musicxml_score(
     if not ts_div or ts_div[0][0] != 0:
         ts_div.insert(0, (0, (4, 4)))
 
-    chords_div = [(_tick_to_div(c.tick, tpb), c.chord, c.key_name) for c in (chord_events or [])]
-    pedals_div = [(_tick_to_div(p.tick, tpb), p.is_down) for p in (pedal_events or [])]
+    chords_div = sorted(
+        [(_tick_to_div(c.tick, tpb), c.chord, c.key_name) for c in (chord_events or [])],
+        key=lambda c: c[0],
+    )
+    pedals_div = sorted(
+        [(_tick_to_div(p.tick, tpb), p.is_down) for p in (pedal_events or [])],
+        key=lambda p: (p[0], 0 if not p[1] else 1),
+    )
+    if auto_pedal_when_empty and not pedals_div:
+        pedals_div = synthesize_missing_pedals(
+            [*rh_pre_flat, *lh_pre_flat],
+            [*rh_q, *lh_q],
+            [c[0] for c in chords_div if c[1]],
+        )
 
     max_div = max(
         [DIVISIONS_PER_QUARTER * 4]
@@ -1314,6 +1726,63 @@ def build_musicxml_score(
     tempo_count = 0
     key_count = 0
     preview_lines: list[str] = []
+
+    measure_ranges = [(ms, ms + ml) for ms, ml, _b, _bt in measures]
+    rh_q = _snap_awkward_durations(rh_q, measure_ranges)
+    lh_q = _snap_awkward_durations(lh_q, measure_ranges)
+
+    rh_acc_tracker = MeasureAccidentalTracker(0)
+    lh_acc_tracker = MeasureAccidentalTracker(0)
+    tie_spell_cache: dict[tuple[str, int], tuple[str, int, int]] = {}
+    chord_timeline = [(t, ch) for t, ch, _ in chords_div if ch]
+
+    # 独立対位法 2 声部小節の事前抽出（小節内に閉じる明確な保続声部＋動きのみ対象）
+    poly_rh: dict[int, tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]] = {}
+    poly_lh: dict[int, tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]] = {}
+    if enable_polyphony:
+        for m_idx, (m_start, m_len, _b, _bt) in enumerate(measures, start=1):
+            m_end = m_start + m_len
+            rh_raw_m = [n for n in rh_pre_flat if n[0] < m_end and n[1] > m_start]
+            if rh_raw_m and all(m_start <= n[0] and n[1] <= m_end for n in rh_raw_m):
+                split_v = split_contrapuntal_measure_voices(rh_raw_m, m_start, m_len)
+                if split_v is not None:
+                    poly_rh[m_idx] = (
+                        _snap_awkward_durations(
+                            _flatten_single_voice_notes(split_v[0]), measure_ranges
+                        ),
+                        _snap_awkward_durations(
+                            _flatten_single_voice_notes(split_v[1]), measure_ranges
+                        ),
+                    )
+            lh_raw_m = [n for n in lh_pre_flat if n[0] < m_end and n[1] > m_start]
+            if lh_raw_m and all(m_start <= n[0] and n[1] <= m_end for n in lh_raw_m):
+                split_v_lh = split_contrapuntal_measure_voices(lh_raw_m, m_start, m_len)
+                if split_v_lh is not None:
+                    poly_lh[m_idx] = (
+                        _snap_awkward_durations(
+                            _flatten_single_voice_notes(split_v_lh[0]), measure_ranges
+                        ),
+                        _snap_awkward_durations(
+                            _flatten_single_voice_notes(split_v_lh[1]), measure_ranges
+                        ),
+                    )
+
+    # ベロシティ強弱・クレッシェンド/デクレッシェンド・スラー推定
+    dyn_plan: DynamicExpressionPlan | None = None
+    slur_starts: set[int] = set()
+    slur_stops: set[int] = set()
+    active_wedge = [False]
+    if auto_dynamics_slurs and rh_q:
+        dyn_plan = estimate_dynamics_and_wedges(rh_q)
+        raw_slur_s, raw_slur_e = estimate_phrase_slurs(rh_q)
+        valid_v1_onsets = sorted({s for s, _e, _p, _v in rh_q})
+        slur_starts, slur_stops = _filter_valid_slurs(
+            raw_slur_s,
+            raw_slur_e,
+            valid_v1_onsets,
+            set(poly_rh.keys()),
+            measure_ranges,
+        )
 
     for m_idx, (m_start, m_len, beats, beat_type) in enumerate(measures, start=1):
         m_el = ET.SubElement(part, "measure", number=str(m_idx))
@@ -1423,37 +1892,103 @@ def build_musicxml_score(
         # この小節内のコード進行を取得 (Staff 1 内の正確な拍位置へ配置)
         m_chords = [(t, ch) for t, ch, _ in chords_div if ch and m_start <= t < m_end]
 
-        prefer_flat = (prev_fifths or 0) < 0
+        active_fifths = prev_fifths if prev_fifths is not None else 0
+        rh_acc_tracker.begin_measure(active_fifths)
+        lh_acc_tracker.begin_measure(active_fifths)
+        prefer_flat = active_fifths < 0
         pedals_in_m = [(t, d) for t, d in pedals_div if m_start <= t < m_end]
 
-        _, active_8va = _emit_staff_measure_content(
-            m_el,
-            staff_num=1,
-            m_start_div=m_start,
-            m_len_div=m_len,
-            notes=rh_in_m,
-            prefer_flat=prefer_flat,
-            chords_in_measure=m_chords,
-            expr_by_key=rh_expr_map,
-            grace_by_div=rh_grace_map,
-            initial_octave_shift=active_8va,
-        )
+        if m_idx in poly_rh:
+            rh_v1, rh_v2 = poly_rh[m_idx]
+            _, active_8va = _emit_staff_measure_content(
+                m_el,
+                staff_num=1,
+                m_start_div=m_start,
+                m_len_div=m_len,
+                notes=rh_v1,
+                prefer_flat=prefer_flat,
+                chords_in_measure=m_chords,
+                expr_by_key=rh_expr_map,
+                grace_by_div=rh_grace_map,
+                initial_octave_shift=active_8va,
+                voice_str_override="1",
+                stem_direction="up",
+                beats=beats,
+                beat_type=beat_type,
+                fifths=active_fifths,
+                chord_timeline=chord_timeline,
+                acc_tracker=rh_acc_tracker,
+                dyn_plan=dyn_plan,
+                active_wedge=active_wedge,
+                allow_midbar_switches=True,
+                tie_spell_cache=tie_spell_cache,
+            )
+            bk_rh = ET.SubElement(m_el, "backup")
+            ET.SubElement(bk_rh, "duration").text = str(m_len)
+            _emit_staff_measure_content(
+                m_el,
+                staff_num=1,
+                m_start_div=m_start,
+                m_len_div=m_len,
+                notes=rh_v2,
+                prefer_flat=prefer_flat,
+                beats=beats,
+                beat_type=beat_type,
+                fifths=active_fifths,
+                chord_timeline=chord_timeline,
+                acc_tracker=rh_acc_tracker,
+                voice_str_override="2",
+                stem_direction="down",
+                allow_midbar_switches=False,
+                tie_spell_cache=tie_spell_cache,
+            )
+        else:
+            _, active_8va = _emit_staff_measure_content(
+                m_el,
+                staff_num=1,
+                m_start_div=m_start,
+                m_len_div=m_len,
+                notes=rh_in_m,
+                prefer_flat=prefer_flat,
+                chords_in_measure=m_chords,
+                expr_by_key=rh_expr_map,
+                grace_by_div=rh_grace_map,
+                initial_octave_shift=active_8va,
+                beats=beats,
+                beat_type=beat_type,
+                fifths=active_fifths,
+                chord_timeline=chord_timeline,
+                acc_tracker=rh_acc_tracker,
+                dyn_plan=dyn_plan,
+                slur_starts=slur_starts,
+                slur_stops=slur_stops,
+                active_wedge=active_wedge,
+                tie_spell_cache=tie_spell_cache,
+            )
         backup = ET.SubElement(m_el, "backup")
         ET.SubElement(backup, "duration").text = str(m_len)
 
-        # 8vb (左手低音域・ヘ音記号時のみ、タイ継続中は切替保留) 判定
+        # 8vb (左手低音域・ヘ音記号時のみ、単発跳躍過剰適用防止・タイ継続中は切替保留) 判定
         want_8vb = active_8vb and desired_lh_clef == "F"
         if desired_lh_clef == "G" or not lh_in_m:
             want_8vb = False
         elif lh_has_incoming_tie:
             want_8vb = active_8vb
         else:
-            lh_min = min(n[2] for n in lh_in_m)
-            lh_max = max(n[2] for n in lh_in_m)
-            if not active_8vb and lh_max <= 48 and lh_min <= 36:
-                want_8vb = True
-            elif active_8vb and (lh_max > 52 or lh_min > 38):
-                want_8vb = False
+            lh_onset_map: dict[int, list[tuple[int, int, int]]] = {}
+            for s_div, e_div, p_v, _vel in lh_in_m:
+                cs = max(m_start, s_div)
+                ce = min(m_end, e_div)
+                if ce > cs:
+                    lh_onset_map.setdefault(cs, []).append((ce - cs, p_v, 0))
+            lh_onsets_m = sorted(lh_onset_map)
+            if lh_onsets_m:
+                first_lps = [it[1] for it in lh_onset_map[lh_onsets_m[0]]]
+                if not active_8vb and lh_onsets_m[0] <= m_start + DIVISIONS_PER_QUARTER:
+                    if _should_start_8vb_at(lh_onsets_m, lh_onset_map, 0):
+                        want_8vb = True
+                elif active_8vb and (max(first_lps) > 52 or min(first_lps) > 38):
+                    want_8vb = False
         if want_8vb and not active_8vb:
             _append_octave_shift(m_el, staff_num=2, shift_type="up", number=2)
             active_8vb = True
@@ -1461,22 +1996,77 @@ def build_musicxml_score(
             _append_octave_shift(m_el, staff_num=2, shift_type="stop", number=2)
             active_8vb = False
 
-        prev_lh_clef, active_8vb = _emit_staff_measure_content(
-            m_el,
-            staff_num=2,
-            m_start_div=m_start,
-            m_len_div=m_len,
-            notes=lh_in_m,
-            prefer_flat=prefer_flat,
-            pedals_in_measure=pedals_in_m,
-            expr_by_key=lh_expr_map,
-            grace_by_div=lh_grace_map,
-            initial_lh_clef=desired_lh_clef,
-            initial_octave_shift=active_8vb,
-        )
+        if m_idx in poly_lh:
+            lh_v5, lh_v6 = poly_lh[m_idx]
+            prev_lh_clef, active_8vb = _emit_staff_measure_content(
+                m_el,
+                staff_num=2,
+                m_start_div=m_start,
+                m_len_div=m_len,
+                notes=lh_v5,
+                prefer_flat=prefer_flat,
+                pedals_in_measure=pedals_in_m,
+                expr_by_key=lh_expr_map,
+                grace_by_div=lh_grace_map,
+                initial_lh_clef=desired_lh_clef,
+                initial_octave_shift=active_8vb,
+                voice_str_override="5",
+                stem_direction="up",
+                beats=beats,
+                beat_type=beat_type,
+                fifths=active_fifths,
+                chord_timeline=chord_timeline,
+                acc_tracker=lh_acc_tracker,
+                allow_midbar_switches=False,
+                tie_spell_cache=tie_spell_cache,
+            )
+            bk_lh = ET.SubElement(m_el, "backup")
+            ET.SubElement(bk_lh, "duration").text = str(m_len)
+            _emit_staff_measure_content(
+                m_el,
+                staff_num=2,
+                m_start_div=m_start,
+                m_len_div=m_len,
+                notes=lh_v6,
+                prefer_flat=prefer_flat,
+                initial_lh_clef=desired_lh_clef,
+                voice_str_override="6",
+                stem_direction="down",
+                beats=beats,
+                beat_type=beat_type,
+                fifths=active_fifths,
+                chord_timeline=chord_timeline,
+                acc_tracker=lh_acc_tracker,
+                allow_midbar_switches=False,
+                tie_spell_cache=tie_spell_cache,
+            )
+        else:
+            prev_lh_clef, active_8vb = _emit_staff_measure_content(
+                m_el,
+                staff_num=2,
+                m_start_div=m_start,
+                m_len_div=m_len,
+                notes=lh_in_m,
+                prefer_flat=prefer_flat,
+                pedals_in_measure=pedals_in_m,
+                expr_by_key=lh_expr_map,
+                grace_by_div=lh_grace_map,
+                initial_lh_clef=desired_lh_clef,
+                initial_octave_shift=active_8vb,
+                beats=beats,
+                beat_type=beat_type,
+                fifths=active_fifths,
+                chord_timeline=chord_timeline,
+                acc_tracker=lh_acc_tracker,
+                counterpart_notes=rh_in_m,
+                tie_spell_cache=tie_spell_cache,
+            )
 
-        # 最終小節で開いている 8va / 8vb を閉じる
+        # 最終小節で開いている 8va / 8vb / wedge を閉じる
         if m_idx == len(measures):
+            if active_wedge[0]:
+                _append_wedge_direction(m_el, "stop", staff_num=1)
+                active_wedge[0] = False
             if active_8va:
                 _append_octave_shift(m_el, staff_num=1, shift_type="stop", number=1)
                 active_8va = False
