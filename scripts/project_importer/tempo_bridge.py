@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import threading
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 from scripts.common.midi_utils import CACHE_DIR
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.tempo_analyzer import (
     AudioAnalysisResult,
@@ -48,6 +51,7 @@ class TempoAnalysisBridge(QObject):
         get_port_callback: Any,
         get_flac_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -55,6 +59,9 @@ class TempoAnalysisBridge(QObject):
         self._get_port = get_port_callback
         self._get_flac = get_flac_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
+        self._drag_before_snapshot: dict[str, Any] | None = None
+        self._pre_analysis_snapshot: dict[str, Any] | None = None
 
         self._audio_tracks: list[dict[str, Any]] = []
         self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
@@ -253,12 +260,54 @@ class TempoAnalysisBridge(QObject):
         self._playing = playing
         self.playbackChanged.emit()
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "ts_numerator": int(self._ts_numerator),
+            "ts_denominator": int(self._ts_denominator),
+            "markers": copy.deepcopy(self._markers),
+            "selected_marker_index": int(self._selected_marker_index),
+            "duration_sec": float(self._duration_sec),
+            "waveform_peaks": list(self._waveform_peaks),
+            "raw_beat_times": list(self._raw_beat_times),
+            "beat_times": list(self._beat_times),
+            "audio_path": str(self._audio_path),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        prev_path = str(self._audio_path)
+        self._ts_numerator = int(snap.get("ts_numerator", 4))
+        self._ts_denominator = int(snap.get("ts_denominator", 4))
+        self._markers = copy.deepcopy(snap.get("markers") or [])
+        n = len(self._markers)
+        sel = int(snap.get("selected_marker_index", 0))
+        self._selected_marker_index = sel if 0 <= sel < n else (0 if n > 0 else -1)
+        self._duration_sec = float(snap.get("duration_sec", 0.0))
+        self._waveform_peaks = list(snap.get("waveform_peaks") or [])
+        self._raw_beat_times = list(snap.get("raw_beat_times") or [])
+        self._beat_times = list(snap.get("beat_times") or [])
+        self._audio_path = str(snap.get("audio_path", ""))
+        if self._audio_path and Path(self._audio_path).is_file():
+            if self._audio_path != prev_path:
+                with contextlib.suppress(Exception):
+                    self._player.load_audio(self._audio_path, self._beat_times)
+            else:
+                self._player.update_beats(self._beat_times)
+        self.timeSignatureChanged.emit()
+        self.markersChanged.emit()
+        self.selectedMarkerChanged.emit()
+        self.analysisChanged.emit()
+        self._save_state()
+
     @Slot(object, str)
     def _on_analysis_done(self, result: AudioAnalysisResult | None, flac_path: str) -> None:
         self._busy = False
         self.busyChanged.emit()
         if result is None:
+            self._pre_analysis_snapshot = None
             return
+
+        before_snap = self._pre_analysis_snapshot
+        self._pre_analysis_snapshot = None
 
         self._audio_path = flac_path
         self._duration_sec = result.duration_sec
@@ -286,6 +335,14 @@ class TempoAnalysisBridge(QObject):
         except Exception as exc:
             self._log_cb(f"試聴用音声の読み込みに失敗しました: {exc}")
 
+        if before_snap is not None:
+            self._undo_manager.push_snapshot(
+                "tempo",
+                "音声テンポ再解析",
+                before_snap,
+                self._capture_undo_state(),
+                self._restore_undo_state,
+            )
         self._log_cb(f"FLAC 解析完了: 基準テンポ {avg_bpm:.0f} BPM / {len(self._beat_times)} 拍")
 
     @Slot()
@@ -490,11 +547,18 @@ class TempoAnalysisBridge(QObject):
         den = int(denominator) if denominator in {2, 4, 8, 16} else 4
         if self._ts_numerator == num and self._ts_denominator == den:
             return
-        self._ts_numerator = num
-        self._ts_denominator = den
-        self.timeSignatureChanged.emit()
-        self._sync_marker_times()
-        self._rebuild_grid()
+        with undo_scope(
+            self._undo_manager,
+            "tempo",
+            f"拍子変更 ({num}/{den})",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._ts_numerator = num
+            self._ts_denominator = den
+            self.timeSignatureChanged.emit()
+            self._sync_marker_times()
+            self._rebuild_grid()
 
     @Slot()
     def refreshTracks(self) -> None:
@@ -536,6 +600,9 @@ class TempoAnalysisBridge(QObject):
         if self._busy:
             return
         self._log_ui("analyzeFlac")
+        self._pre_analysis_snapshot = (
+            self._capture_undo_state() if self._beat_times or self._markers else None
+        )
 
         selected_track = (
             self._audio_tracks[self._selected_audio_track_index]
@@ -641,17 +708,24 @@ class TempoAnalysisBridge(QObject):
                 break
         detected_bpm = float(detect_segment_average_bpm(self._raw_beat_times, snap_sec, end_sec))
 
-        new_marker = TempoMarker(
-            bar_index=bar_idx,
-            time_sec=snap_sec,
-            bpm=detected_bpm,
-            gradual_transition=False,
-            is_locked=False,
-        )
-        self._markers.append(new_marker)
-        self._markers.sort(key=lambda m: m.bar_index)
-        self._selected_marker_index = self._markers.index(new_marker)
-        self._rebuild_grid()
+        with undo_scope(
+            self._undo_manager,
+            "tempo",
+            f"小節 {bar_idx + 1} へマーカー追加",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            new_marker = TempoMarker(
+                bar_index=bar_idx,
+                time_sec=snap_sec,
+                bpm=detected_bpm,
+                gradual_transition=False,
+                is_locked=False,
+            )
+            self._markers.append(new_marker)
+            self._markers.sort(key=lambda m: m.bar_index)
+            self._selected_marker_index = self._markers.index(new_marker)
+            self._rebuild_grid()
         self._log_cb(
             f"小節 {bar_idx + 1} ({snap_sec:.2f}s) に"
             f"テンポマーカーを追加しました ({detected_bpm:.0f} BPM)"
@@ -664,10 +738,17 @@ class TempoAnalysisBridge(QObject):
         if idx <= 0 or idx >= len(self._markers) or self._markers[idx].is_locked:
             return
         self._log_ui("removeSelectedMarker", f"idx={idx}")
-        removed = self._markers.pop(idx)
-        self._selected_marker_index = max(0, idx - 1)
-        self._sync_marker_times()
-        self._rebuild_grid()
+        with undo_scope(
+            self._undo_manager,
+            "tempo",
+            f"マーカー削除 (小節 {self._markers[idx].bar_index + 1})",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            removed = self._markers.pop(idx)
+            self._selected_marker_index = max(0, idx - 1)
+            self._sync_marker_times()
+            self._rebuild_grid()
         self._log_cb(f"小節 {removed.bar_index + 1} のテンポマーカーを削除しました")
 
     @Slot(int, float)
@@ -675,6 +756,8 @@ class TempoAnalysisBridge(QObject):
         """四角マーカーを左右にドラッグ移動し、前区間のテンポと後続拍を連動更新する。"""
         if not (0 <= index < len(self._markers)) or self._duration_sec <= 0:
             return
+        if self._drag_before_snapshot is None and not self._undo_manager.is_restoring("tempo"):
+            self._drag_before_snapshot = self._capture_undo_state()
 
         if index == 0:
             clamped = round(max(0.0, min(self._duration_sec - 0.5, float(new_sec))), 4)
@@ -715,6 +798,8 @@ class TempoAnalysisBridge(QObject):
             return
         if beat_index % self._ts_numerator != 0:
             return
+        if self._drag_before_snapshot is None and not self._undo_manager.is_restoring("tempo"):
+            self._drag_before_snapshot = self._capture_undo_state()
 
         bar_idx = beat_index // self._ts_numerator
         if bar_idx == 0:
@@ -744,8 +829,18 @@ class TempoAnalysisBridge(QObject):
 
     @Slot()
     def commitBeatEdits(self) -> None:
-        """ドラッグ完了時にクリック音トラックを最新の拍位置で再生成する。"""
+        """ドラッグ完了時にクリック音トラックを最新の拍位置で再生成し Undo 履歴へ記録する。"""
         self._player.update_beats(self._beat_times)
+        if self._drag_before_snapshot is not None:
+            before = self._drag_before_snapshot
+            self._drag_before_snapshot = None
+            self._undo_manager.push_snapshot(
+                "tempo",
+                "拍・マーカー位置ドラッグ調整",
+                before,
+                self._capture_undo_state(),
+                self._restore_undo_state,
+            )
 
     @Slot(str)
     def setSelectedMarkerBpm(self, bpm_text: str) -> None:
@@ -759,9 +854,16 @@ class TempoAnalysisBridge(QObject):
             return
         if not (20.0 <= val <= 300.0):
             return
-        self._markers[idx].bpm = val
-        self._sync_marker_times()
-        self._rebuild_grid()
+        with undo_scope(
+            self._undo_manager,
+            "tempo",
+            f"マーカー BPM 変更 ({val:.2f})",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._markers[idx].bpm = val
+            self._sync_marker_times()
+            self._rebuild_grid()
 
     @Slot(bool)
     def setSelectedMarkerGradual(self, enabled: bool) -> None:
@@ -769,9 +871,16 @@ class TempoAnalysisBridge(QObject):
         idx = self._selected_marker_index
         if not (0 <= idx < len(self._markers)):
             return
-        self._markers[idx].gradual_transition = bool(enabled)
-        self._sync_marker_times()
-        self._rebuild_grid()
+        with undo_scope(
+            self._undo_manager,
+            "tempo",
+            "加減速オプション切替",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._markers[idx].gradual_transition = bool(enabled)
+            self._sync_marker_times()
+            self._rebuild_grid()
 
     @Slot()
     def detectSelectedMarkerTempo(self) -> None:
@@ -789,9 +898,16 @@ class TempoAnalysisBridge(QObject):
             self._markers[idx + 1].time_sec if idx + 1 < len(self._markers) else self._duration_sec
         )
         detected = float(detect_segment_average_bpm(self._raw_beat_times, start_sec, end_sec))
-        self._markers[idx].bpm = detected
-        self._sync_marker_times()
-        self._rebuild_grid()
+        with undo_scope(
+            self._undo_manager,
+            "tempo",
+            f"区間平均テンポ自動検出 ({detected:.0f} BPM)",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._markers[idx].bpm = detected
+            self._sync_marker_times()
+            self._rebuild_grid()
         self._log_cb(
             f"小節 {self._markers[idx].bar_index + 1} の"
             f"区間平均テンポを {detected:.0f} BPM と検出しました"

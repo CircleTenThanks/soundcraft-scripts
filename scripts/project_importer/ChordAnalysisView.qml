@@ -56,15 +56,106 @@ ColumnLayout {
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Label {
+                    Layout.alignment: Qt.AlignTop
+                    Layout.preferredWidth: 118
+                    padding: 4
+                    text: "併用 MIDI セット:"
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    spacing: 4
+
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 0
+                        spacing: 10
+
+                        Repeater {
+                            model: root.chordBridge.midiTrackItems
+
+                            delegate: CheckBox {
+                                id: midiCheck
+
+                                required property int index
+                                required property var modelData
+
+                                checked: midiCheck.modelData.checked
+                                enabled: !root.chordBridge.busy
+                                text: midiCheck.modelData.name + " (" + midiCheck.modelData.kind + ", id:" + midiCheck.modelData.id + (midiCheck.modelData.muted ? ", ミュート中" : "") + ")"
+                                onToggled: root.chordBridge.setMidiTrackChecked(midiCheck.index, midiCheck.checked)
+                            }
+                        }
+
+                        Label {
+                            color: "#6B7280"
+                            font.pixelSize: 12
+                            padding: 4
+                            text: "（「トラック一覧を更新」を押すと SoundCraft 上の MIDI トラックが表示されます）"
+                            visible: root.chordBridge.midiTrackItems.length === 0
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 0
+                        border.color: "#B8D0E8"
+                        border.width: 1
+                        color: "#F0F6FC"
+                        implicitHeight: midiHintLabel.implicitHeight + 10
+                        radius: 4
+
+                        Label {
+                            id: midiHintLabel
+
+                            anchors.left: parent.left
+                            anchors.margins: 5
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            color: "#2B3A4A"
+                            font.pixelSize: 11
+                            text: "※ 右手 (Right Hand)＋左手 (Left Hand) のようなスケッチ MIDI をセットで複数チェックすると、音声解析に加えて MIDI の正確な構成音・最低音（ベース音）も併用してコード・オンコード・転調の検出精度を高められます。\n前提: 選択する MIDI は「テンポ倍率変換」や「トラック同期」等で対象オーディオと位置・テンポが揃っている必要があります（ズレたトラックを混ぜると精度が下がります）。音声のみで検出する場合はすべて未チェックにしてください。"
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+            }
+
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 Button {
                     enabled: !root.chordBridge.busy
                     highlighted: true
                     text: root.chordBridge.busy ? "検出中..." : "コード検出を実行"
-                    onClicked: root.chordBridge.analyzeChords()
+                    onClicked: {
+                        if (root.chordBridge.hasExistingResult) {
+                            reanalyzeConfirmDialog.open();
+                        } else {
+                            root.chordBridge.analyzeChords();
+                        }
+                    }
+                }
+
+                Button {
+                    ToolTip.delay: 250
+                    ToolTip.text: "直前のコード再検出や上書き読込の直前に自動保存された編集状態へ復旧します"
+                    ToolTip.visible: hovered
+                    enabled: !root.chordBridge.busy && root.chordBridge.hasReanalyzeBackup
+                    text: "検出前バックアップ復元"
+                    onClicked: root.chordBridge.restoreLatestBackup()
                 }
 
                 Button {
@@ -130,12 +221,14 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 Label {
                     font.bold: true
                     padding: 4
-                    text: "推定キー: " + root.chordBridge.keyName + " (BPM: " + root.chordBridge.bpm.toFixed(1) + ")"
+                    text: "推定キー: " + root.chordBridge.keyName + " (BPM: " + root.chordBridge.bpm.toFixed(1) + ")" + (root.chordBridge.usedMidiAnalysis ? " [音声+MIDI併用]" : "")
                 }
 
                 Button {
@@ -324,6 +417,14 @@ ColumnLayout {
                                         font.pixelSize: 13
                                         text: segBlock.modelData.chord
                                     }
+
+                                    Label {
+                                        color: "#e9d5ff"
+                                        elide: Text.ElideRight
+                                        font.pixelSize: 10
+                                        text: "元:" + String(segBlock.modelData.prePredictChord || "")
+                                        visible: segBlock.modelData.isPredicted && segBlock.width >= 78 && String(segBlock.modelData.prePredictChord || "") !== "" && String(segBlock.modelData.prePredictChord || "") !== String(segBlock.modelData.chord)
+                                    }
                                 }
 
                                 MouseArea {
@@ -331,12 +432,18 @@ ColumnLayout {
                                     anchors.fill: parent
                                     cursorShape: root.chordBridge.splitMode ? Qt.CrossCursor : Qt.PointingHandCursor
                                     enabled: !root.chordBridge.splitMode
+                                    hoverEnabled: true
+                                    ToolTip.delay: 250
+                                    ToolTip.text: segBlock.modelData.isPredicted && String(segBlock.modelData.prePredictChord || "") !== String(segBlock.modelData.chord) ? ("★ 先読み変更済: " + segBlock.modelData.chord + "（先読み前: " + segBlock.modelData.prePredictChord + "）") : ""
+                                    ToolTip.visible: containsMouse && ToolTip.text.length > 0
                                     onClicked: mouse => {
                                         root.forceActiveFocus();
                                         root.chordBridge.selectSegment(segBlock.index);
                                         if (mouse.button === Qt.RightButton) {
                                             chordContextMenu.targetSegIndex = segBlock.index;
                                             chordContextMenu.targetChord = segBlock.modelData.chord;
+                                            chordContextMenu.targetPrePredictChord = String(segBlock.modelData.prePredictChord || "");
+                                            chordContextMenu.targetIsPredicted = Boolean(segBlock.modelData.isPredicted);
                                             chordContextMenu.popup();
                                         }
                                     }
@@ -348,6 +455,8 @@ ColumnLayout {
                             id: chordContextMenu
 
                             property string targetChord: ""
+                            property bool targetIsPredicted: false
+                            property string targetPrePredictChord: ""
                             property int targetSegIndex: -1
 
                             MenuItem {
@@ -359,6 +468,13 @@ ColumnLayout {
                                 enabled: root.chordBridge.hasCopiedChord
                                 text: root.chordBridge.hasCopiedChord ? ("コードを貼り付け (" + root.chordBridge.copiedChord + ")") : "コードを貼り付け"
                                 onTriggered: root.chordBridge.pasteChordToSegment(chordContextMenu.targetSegIndex)
+                            }
+
+                            MenuItem {
+                                enabled: chordContextMenu.targetIsPredicted && chordContextMenu.targetPrePredictChord.length > 0 && chordContextMenu.targetPrePredictChord !== chordContextMenu.targetChord
+                                text: chordContextMenu.targetPrePredictChord ? ("★ 先読み前の「" + chordContextMenu.targetPrePredictChord + "」に戻す") : "先読み前のコードに戻す"
+                                visible: enabled
+                                onTriggered: root.chordBridge.revertSegmentToPrePredictChord(chordContextMenu.targetSegIndex)
                             }
                         }
 
@@ -436,6 +552,8 @@ ColumnLayout {
 
                                 anchors.fill: parent
                                 renderTarget: Canvas.Image
+                                onHeightChanged: requestPaint()
+                                onWidthChanged: requestPaint()
                                 onPaint: {
                                     if (width <= 0 || height <= 0) {
                                         return;
@@ -528,6 +646,11 @@ ColumnLayout {
 
                             anchors.fill: parent
                             renderTarget: Canvas.Image
+                            Component.onCompleted: requestPaint()
+                            onHeightChanged: requestPaint()
+                            onVisibleChanged: if (visible)
+                                requestPaint()
+                            onWidthChanged: requestPaint()
                             onPaint: {
                                 const w = width;
                                 const h = height;
@@ -601,6 +724,8 @@ ColumnLayout {
 
             PlaybackTransportBar {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 chordOverlayVolume: root.chordBridge.chordOverlayVolume
                 clickMuted: root.chordBridge.clickMuted
                 clickVolume: root.chordBridge.clickVolume
@@ -711,6 +836,57 @@ ColumnLayout {
                     onToggled: root.chordBridge.autoPredictAhead = autoPredictCheck.checked
                 }
 
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    border.color: "#8b5cf6"
+                    border.width: 1
+                    color: "#f3e8ff"
+                    implicitHeight: prePredictCol.implicitHeight + 10
+                    radius: 4
+                    visible: root.chordBridge.selectedSegmentPredictedByEdit && root.chordBridge.selectedSegmentPrePredictChord.length > 0 && root.chordBridge.selectedSegmentPrePredictChord !== root.chordBridge.selectedSegmentChord
+
+                    ColumnLayout {
+                        id: prePredictCol
+
+                        anchors.left: parent.left
+                        anchors.margins: 5
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        spacing: 4
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredWidth: 0
+                            color: "#5b21b6"
+                            font.bold: true
+                            font.pixelSize: 11
+                            text: "★ 先読み更新中（先読み前のコード: " + root.chordBridge.selectedSegmentPrePredictChord + "）"
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredWidth: 0
+                            spacing: 6
+
+                            Button {
+                                text: "元を試聴"
+                                onClicked: root.chordBridge.previewChord(root.chordBridge.selectedSegmentPrePredictChord)
+                            }
+
+                            Button {
+                                highlighted: true
+                                text: "「" + root.chordBridge.selectedSegmentPrePredictChord + "」に戻して確定"
+                                onClicked: root.chordBridge.revertSelectedToPrePredictChord()
+                            }
+                        }
+                    }
+                }
+
                 Label {
                     Layout.fillWidth: true
                     color: "#e65100"
@@ -766,23 +942,42 @@ ColumnLayout {
 
                     Button {
                         ToolTip.delay: 300
-                        ToolTip.text: "直前のコード変更・長さ変更を元に戻す"
+                        ToolTip.text: "直前のコード変更・長さ変更・再検出を元に戻す"
                         ToolTip.visible: hovered
-                        enabled: root.chordBridge.canUndoEdit
-                        text: "元に戻す"
+                        enabled: !root.chordBridge.busy && root.chordBridge.canUndoEdit
+                        icon.color: palette.buttonText
+                        icon.height: 15
+                        icon.source: "../common/icons/undo.svg"
+                        icon.width: 15
+                        text: "戻す"
                         onClicked: root.chordBridge.undoLastChordEdit()
+                    }
+
+                    Button {
+                        ToolTip.delay: 300
+                        ToolTip.text: "元に戻したコード編集・再検出を進める（やり直す）"
+                        ToolTip.visible: hovered
+                        enabled: !root.chordBridge.busy && root.chordBridge.canRedoEdit
+                        icon.color: palette.buttonText
+                        icon.height: 15
+                        icon.source: "../common/icons/redo.svg"
+                        icon.width: 15
+                        text: "進める"
+                        onClicked: root.chordBridge.redoLastChordEdit()
                     }
                 }
 
-                // 既出確定区間からの類似コード＆長さ同時提案（Detected タブ時のみ表示）
+                // 既出確定区間からの類似コード＆長さ同時提案（Detected / 進行予測タブ時に表示・転調換算対応）
                 Rectangle {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     border.color: "#3e4a66"
                     border.width: 1
                     color: "#1f2533"
                     implicitHeight: Math.min(160, similarCol.implicitHeight + 12)
                     radius: 4
-                    visible: root.chordBridge.assistantTabIndex === 0 && root.chordBridge.similarConfirmedProposals.length > 0
+                    visible: (root.chordBridge.assistantTabIndex === 0 || root.chordBridge.assistantTabIndex === 2) && root.chordBridge.similarConfirmedProposals.length > 0
 
                     ColumnLayout {
                         id: similarCol
@@ -796,7 +991,7 @@ ColumnLayout {
                             color: "#9ec5ff"
                             font.bold: true
                             font.pixelSize: 11
-                            text: "既出確定コードからの提案（コード＋長さ同時反映）"
+                            text: "既出確定コードからの提案（コード＋長さ同時反映・転調換算対応）"
                         }
 
                         ListView {
@@ -923,12 +1118,12 @@ ColumnLayout {
                                 }
 
                                 Label {
-                                    Layout.preferredWidth: 150
-                                    color: "#9aa8c7"
+                                    Layout.preferredWidth: 165
+                                    color: candRow.modelData.reason.indexOf("★") === 0 ? "#c4b5fd" : "#9aa8c7"
                                     elide: Text.ElideRight
                                     font.pixelSize: 10
                                     text: candRow.modelData.reason || ""
-                                    visible: root.chordBridge.assistantTabIndex === 2 && text.length > 0
+                                    visible: (root.chordBridge.assistantTabIndex === 2 || candRow.modelData.reason.indexOf("★") === 0) && text.length > 0
                                 }
 
                                 Item {
@@ -1183,6 +1378,11 @@ ColumnLayout {
                             anchors.fill: parent
                             anchors.margins: 3
                             renderTarget: Canvas.Image
+                            Component.onCompleted: requestPaint()
+                            onHeightChanged: requestPaint()
+                            onVisibleChanged: if (visible)
+                                requestPaint()
+                            onWidthChanged: requestPaint()
                             onPaint: {
                                 const w = width;
                                 const h = height;
@@ -1248,5 +1448,23 @@ ColumnLayout {
                 }
             }
         }
+    }
+
+    Dialog {
+        id: reanalyzeConfirmDialog
+
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        title: "コード再検出の確認"
+        width: Math.min(460, Math.max(320, root.width - 40))
+
+        Label {
+            text: "すでにコード区間（全 " + root.chordBridge.segmentCount + " 区間 / 確定済み " + root.chordBridge.confirmedSegmentCount + " 区間）が保持されています。\n「コード検出」を再実行して現在の編集内容を上書きしますか？\n\n※ 実行しても直前の状態は自動バックアップされ、上部の「元に戻す (⌘Z)」または「検出前バックアップ復元」からすぐ復旧できます。"
+            width: 380
+            wrapMode: Text.WordWrap
+        }
+
+        onAccepted: root.chordBridge.analyzeChords()
     }
 }

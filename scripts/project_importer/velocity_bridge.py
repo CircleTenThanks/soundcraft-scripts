@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from typing import Any
 
@@ -16,6 +17,7 @@ from scripts.common.midi_utils import (
 )
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.velocity_applicator import (
     TrackVelocityResult,
@@ -44,12 +46,15 @@ class VelocityApplyBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
+        self._pre_analyze_snapshot: dict[str, Any] | None = None
 
         self._audio_tracks: list[dict[str, Any]] = []
         self._audio_labels: list[str] = ["(基準音声なし / 均等特徴)"]
@@ -172,10 +177,45 @@ class VelocityApplyBridge(QObject):
     def midiTrackItems(self) -> list[dict[str, Any]]:
         return self._midi_items
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "checked_ids": [int(it["id"]) for it in self._midi_items if it.get("checked")],
+            "strength_pct": float(self._strength_pct),
+            "min_velocity": int(self._min_velocity),
+            "max_velocity": int(self._max_velocity),
+            "mute_source": bool(self._mute_source),
+            "plan": copy.deepcopy(self._plan),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        cset = set(int(x) for x in snap.get("checked_ids", []))
+        for it in self._midi_items:
+            it["checked"] = int(it["id"]) in cset
+        self._strength_pct = float(snap.get("strength_pct", 100.0))
+        self._min_velocity = int(snap.get("min_velocity", 20))
+        self._max_velocity = int(snap.get("max_velocity", 120))
+        self._mute_source = bool(snap.get("mute_source", True))
+        self._plan = copy.deepcopy(snap.get("plan"))
+        self._preview_dirty = True
+        self.tracksChanged.emit()
+        self.paramsChanged.emit()
+        if self._plan is not None:
+            self._sync_segment_items_from_plan()
+        else:
+            self.previewChanged.emit()
+        self._save_state()
+
     @Slot(int, bool)
     def setMidiTrackChecked(self, index: int, checked: bool) -> None:
         if 0 <= index < len(self._midi_items):
-            self._midi_items[index]["checked"] = bool(checked)
+            with undo_scope(
+                self._undo_manager,
+                "velocity_apply",
+                f"抑揚対象トラック選択変更 ({index + 1})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._midi_items[index]["checked"] = bool(checked)
             self._log_ui("setMidiTrackChecked", f"idx={index},checked={checked}")
             self.tracksChanged.emit()
 
@@ -205,9 +245,16 @@ class VelocityApplyBridge(QObject):
     def strengthPct(self, value: float) -> None:
         val = max(0.0, min(200.0, float(value)))
         if abs(self._strength_pct - val) > 1e-4:
-            self._strength_pct = val
+            with undo_scope(
+                self._undo_manager,
+                "velocity_apply",
+                f"抑揚強度変更 ({val:.0f}%)",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._strength_pct = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(int, notify=paramsChanged)
     def minVelocity(self) -> int:
@@ -217,11 +264,18 @@ class VelocityApplyBridge(QObject):
     def minVelocity(self, value: int) -> None:
         val = max(1, min(127, int(value)))
         if self._min_velocity != val:
-            self._min_velocity = val
-            if self._max_velocity < val:
-                self._max_velocity = val
+            with undo_scope(
+                self._undo_manager,
+                "velocity_apply",
+                f"最小ベロシティ変更 ({val})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._min_velocity = val
+                if self._max_velocity < val:
+                    self._max_velocity = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(int, notify=paramsChanged)
     def maxVelocity(self) -> int:
@@ -231,9 +285,16 @@ class VelocityApplyBridge(QObject):
     def maxVelocity(self, value: int) -> None:
         val = max(self._min_velocity, min(127, int(value)))
         if self._max_velocity != val:
-            self._max_velocity = val
+            with undo_scope(
+                self._undo_manager,
+                "velocity_apply",
+                f"最大ベロシティ変更 ({val})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._max_velocity = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(str, notify=paramsChanged)
     def outputSuffix(self) -> str:
@@ -559,11 +620,21 @@ class VelocityApplyBridge(QObject):
     def _on_plan_done(self, plan: Any) -> None:
         self._busy = False
         self.busyChanged.emit()
+        before_snap = self._pre_analyze_snapshot
+        self._pre_analyze_snapshot = None
         if not isinstance(plan, VelocityApplyPlan):
             return
         self._plan = plan
         self._preview_dirty = True
         self._sync_segment_items_from_plan()
+        if before_snap is not None:
+            self._undo_manager.push_snapshot(
+                "velocity_apply",
+                "ベロシティ抑揚を再解析",
+                before_snap,
+                self._capture_undo_state(),
+                self._restore_undo_state,
+            )
         self._log_cb(f"抑揚適用プレビュー生成完了: {plan.summary_text}")
 
     @Slot()
@@ -606,6 +677,7 @@ class VelocityApplyBridge(QObject):
             else None
         )
         self._log_ui("analyzeAndPreview", f"midi={selected_ids},audio={aud_id}")
+        self._pre_analyze_snapshot = self._capture_undo_state() if self._plan is not None else None
         port = int(self._get_port())
         cjson = self._chord_json_path
         strength = self._strength_pct

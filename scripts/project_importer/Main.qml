@@ -110,6 +110,29 @@ ApplicationWindow {
         startupRestoreTimer.start();
     }
 
+    function isTextInputFocused() {
+        const item = window.activeFocusItem;
+        if (!item) {
+            return false;
+        }
+        const name = String(item);
+        return name.indexOf("TextInput") >= 0 || name.indexOf("TextField") >= 0 || name.indexOf("TextArea") >= 0 || name.indexOf("TextEdit") >= 0;
+    }
+
+    Shortcut {
+        context: Qt.ApplicationShortcut
+        enabled: window.bridge.canUndoCurrentMenu && !window.isTextInputFocused()
+        sequences: [StandardKey.Undo]
+        onActivated: window.bridge.undoActiveMenu()
+    }
+
+    Shortcut {
+        context: Qt.ApplicationShortcut
+        enabled: window.bridge.canRedoCurrentMenu && !window.isTextInputFocused()
+        sequences: [StandardKey.Redo, "Ctrl+Y", "Ctrl+Shift+Z"]
+        onActivated: window.bridge.redoActiveMenu()
+    }
+
     Timer {
         id: startupRestoreTimer
 
@@ -181,10 +204,43 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 elide: Text.ElideRight
                 font.pixelSize: 11
                 opacity: 0.72
                 text: window.currentMenuDesc
+            }
+
+            Button {
+                id: globalUndoBtn
+
+                ToolTip.delay: 250
+                ToolTip.text: window.bridge.canUndoCurrentMenu ? ("元に戻す: " + window.bridge.undoCurrentMenuLabel + " (Cmd/Ctrl+Z)") : "元に戻せる操作はありません"
+                ToolTip.visible: hovered
+                enabled: window.bridge.canUndoCurrentMenu
+                icon.color: palette.buttonText
+                icon.height: 16
+                icon.source: "../common/icons/undo.svg"
+                icon.width: 16
+                implicitHeight: 28
+                text: "元に戻す"
+                onClicked: window.bridge.undoActiveMenu()
+            }
+
+            Button {
+                id: globalRedoBtn
+
+                ToolTip.delay: 250
+                ToolTip.text: window.bridge.canRedoCurrentMenu ? ("進める: " + window.bridge.redoCurrentMenuLabel + " (Cmd/Ctrl+Shift+Z)") : "やり直せる操作はありません"
+                ToolTip.visible: hovered
+                enabled: window.bridge.canRedoCurrentMenu
+                icon.color: palette.buttonText
+                icon.height: 16
+                icon.source: "../common/icons/redo.svg"
+                icon.width: 16
+                implicitHeight: 28
+                text: "進める"
+                onClicked: window.bridge.redoActiveMenu()
             }
         }
 
@@ -264,11 +320,15 @@ ApplicationWindow {
             ColumnLayout {
                 Layout.fillHeight: true
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 StackLayout {
                     Layout.fillHeight: true
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     currentIndex: window.activeStackIndex
 
                     ColumnLayout {
@@ -683,6 +743,8 @@ ApplicationWindow {
 
                 NextMenuLinksBar {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     nextMenus: window.currentNextMenus
                     onMenuSelected: function (menuId) {
                         window.selectMenu(menuId);
@@ -691,7 +753,9 @@ ApplicationWindow {
 
                 LogPanel {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     Layout.preferredHeight: 145
+                    Layout.preferredWidth: 0
                     logText: window.bridge.logText
                     onClearRequested: window.bridge.clearLog()
                 }

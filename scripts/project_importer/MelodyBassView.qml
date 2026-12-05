@@ -41,6 +41,8 @@ ColumnLayout {
 
                 Flow {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     spacing: 8
 
                     Repeater {
@@ -83,6 +85,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 10
 
                 RowLayout {
@@ -158,6 +162,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 Label {
@@ -436,6 +442,8 @@ ColumnLayout {
 
             PlaybackTransportBar {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 clickMuted: root.melodyBassBridge.clickMuted
                 clickVolume: root.melodyBassBridge.clickVolume
                 durationSec: root.melodyBassBridge.durationSec
@@ -476,6 +484,8 @@ ColumnLayout {
 
             Label {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 font.pixelSize: 12
                 text: root.melodyBassBridge.summaryText
                 wrapMode: Text.WordWrap

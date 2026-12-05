@@ -31,6 +31,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 RowLayout {
@@ -91,6 +93,8 @@ ColumnLayout {
 
                 Flow {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     spacing: 8
 
                     Repeater {
@@ -120,6 +124,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 10
 
                 RowLayout {
@@ -196,34 +202,38 @@ ColumnLayout {
             anchors.fill: parent
             spacing: 6
 
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
-                Label {
-                    text: "ズーム:"
-                }
+                RowLayout {
+                    spacing: 8
 
-                Slider {
-                    Layout.preferredWidth: 160
-                    from: 1.0
-                    to: 40.0
-                    value: root.velocityBridge.zoom
-                    onMoved: root.velocityBridge.zoom = value
-                }
+                    Label {
+                        text: "ズーム:"
+                    }
 
-                Label {
-                    text: root.velocityBridge.zoom.toFixed(1) + "x"
-                }
+                    Slider {
+                        Layout.preferredWidth: 160
+                        from: 1.0
+                        to: 40.0
+                        value: root.velocityBridge.zoom
+                        onMoved: root.velocityBridge.zoom = value
+                    }
 
-                Item {
-                    Layout.fillWidth: true
+                    Label {
+                        text: root.velocityBridge.zoom.toFixed(1) + "x"
+                    }
                 }
 
                 Label {
                     font.pixelSize: 11
+                    height: 28
                     opacity: 0.78
                     text: "凡例:  灰=元ベロシティ  /  橙=強くなった音  /  青=弱くなった音  /  緑=変化なし"
+                    verticalAlignment: Text.AlignVCenter
                 }
             }
 
@@ -489,6 +499,8 @@ ColumnLayout {
 
             PlaybackTransportBar {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 clickMuted: root.velocityBridge.clickMuted
                 clickVolume: root.velocityBridge.clickVolume
                 durationSec: root.velocityBridge.durationSec
@@ -526,6 +538,8 @@ ColumnLayout {
 
             Label {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 font.pixelSize: 12
                 text: root.velocityBridge.summaryText
                 wrapMode: Text.WordWrap

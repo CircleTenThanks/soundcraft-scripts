@@ -25,23 +25,62 @@ CACHE_DIR = PROJECT_ROOT / "cache"
 STATE_DIR = PROJECT_ROOT / "state"
 
 
-def parse_tempo_events_from_session(session: dict[str, Any]) -> list[tuple[int, float]]:
-    """セッションのテンポマップを (sample_pos, bpm) の昇順リストとして返す。"""
+def session_tempo_tick_positions(session: dict[str, Any]) -> list[tuple[int, int, float]]:
+    """セッションのテンポマップを (tick, sample_pos, bpm) の昇順リストとして返す。"""
+    sr = max(1, int(session.get("sample_rate", 48000)))
     raw = session.get("tempo", [])
-    events: list[tuple[int, float]] = []
-    if isinstance(raw, list):
+    if not isinstance(raw, list) or not raw:
+        return [(0, 0, 120.0)]
+
+    # SoundCraft の session.inspect("tempo") は {bpm, tick} を返す。
+    # テスト等で旧形式 {bpm, at}（サンプル単位）が渡された場合も後方互換で扱う。
+    if any(isinstance(item, dict) and "tick" in item for item in raw):
+        tick_items: list[tuple[int, float]] = []
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            at = int(item.get("at", item.get("tick", 0)))
+            tick_val = max(0, int(item.get("tick", 0)))
             bpm = max(10.0, float(item.get("bpm", 120.0)))
-            events.append((at, bpm))
-    if not events:
-        return [(0, 120.0)]
-    events.sort(key=lambda x: x[0])
-    if events[0][0] > 0:
-        events.insert(0, (0, events[0][1]))
-    return events
+            tick_items.append((tick_val, bpm))
+        if not tick_items:
+            return [(0, 0, 120.0)]
+        tick_items.sort(key=lambda x: x[0])
+        if tick_items[0][0] > 0:
+            tick_items.insert(0, (0, tick_items[0][1]))
+
+        resolved: list[tuple[int, int, float]] = []
+        acc_samples = 0.0
+        prev_tick = 0
+        prev_bpm = tick_items[0][1]
+        for tick_val, bpm in tick_items:
+            if tick_val > prev_tick:
+                dt_sec = ((tick_val - prev_tick) / float(DEFAULT_TICKS_PER_QUARTER)) * (
+                    60.0 / prev_bpm
+                )
+                acc_samples += dt_sec * sr
+            resolved.append((tick_val, round(acc_samples), bpm))
+            prev_tick = tick_val
+            prev_bpm = bpm
+        return resolved
+
+    legacy: list[tuple[int, float]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        at_samp = max(0, int(item.get("at", 0)))
+        bpm = max(10.0, float(item.get("bpm", 120.0)))
+        legacy.append((at_samp, bpm))
+    if not legacy:
+        return [(0, 0, 120.0)]
+    legacy.sort(key=lambda x: x[0])
+    if legacy[0][0] > 0:
+        legacy.insert(0, (0, legacy[0][1]))
+    return [(at_samp, at_samp, bpm) for at_samp, bpm in legacy]
+
+
+def parse_tempo_events_from_session(session: dict[str, Any]) -> list[tuple[int, float]]:
+    """セッションのテンポマップを (sample_pos, bpm) の昇順リストとして返す。"""
+    return [(sample_pos, bpm) for _tick, sample_pos, bpm in session_tempo_tick_positions(session)]
 
 
 def get_session_effective_bpm(
@@ -84,27 +123,36 @@ def clear_session_tempos(
 ) -> int:
     """既存の 0 以外のテンポ変更イベントをすべて削除し、上書き反映時の残存を防ぐ。"""
     session = client.session_inspect("summary")
-    tempos = session.get("tempo", [])
-    if not isinstance(tempos, list):
-        return 0
-    # 後ろから削除してサンプル位置のずれを最小化する
-    removable_ats = sorted(
-        {
-            int(item.get("at", item.get("tick", 0)))
-            for item in tempos
-            if isinstance(item, dict) and int(item.get("at", item.get("tick", 0))) > 0
-        },
+    positions = session_tempo_tick_positions(session)
+    # event.tempo_remove の `at` は整数指定時にサンプル位置として解釈されるため、
+    # サンプル位置へ換算した上で後ろのイベントから順に削除して後続ずれを防ぐ
+    targets = sorted(
+        {(tick_val, sample_pos) for tick_val, sample_pos, _bpm in positions if tick_val > 0},
+        key=lambda x: x[0],
         reverse=True,
     )
     removed = 0
-    for at_val in removable_ats:
-        res = client.execute("event.tempo_remove", {"at": at_val})
-        if isinstance(res, dict) and res.get("removed", True):
-            removed += 1
-        else:
-            removed += 1
+    failed_ticks: list[int] = []
+    for tick_val, sample_pos in targets:
+        deleted = False
+        # 端数丸めによる ±1〜2 サンプル差を吸収して確実に該当 tick を削除する
+        for delta in (0, -1, 1, -2, 2):
+            probe = max(1, sample_pos + delta)
+            res = client.execute("event.tempo_remove", {"at": probe})
+            if isinstance(res, dict) and res.get("removed") is True:
+                removed += 1
+                deleted = True
+                break
+        if not deleted:
+            failed_ticks.append(tick_val)
     if removed > 0 and log_cb is not None:
         log_cb(f"既存のテンポ変更イベント {removed} 件を削除しました。")
+    if failed_ticks and log_cb is not None:
+        log_cb(
+            "警告: 一部の既存テンポイベントを削除できませんでした "
+            f"(tick={failed_ticks})。\n"
+            "SoundCraft 上で不要なテンポマーカーが残っていないか確認してください。"
+        )
     return removed
 
 

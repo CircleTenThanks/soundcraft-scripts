@@ -78,6 +78,12 @@ ScrollView {
 
     Component.onCompleted: syncContentWidth()
     onAutoFollowChanged: ensurePlayheadVisible()
+    onAvailableWidthChanged: syncContentWidth()
     onPlayheadSecChanged: ensurePlayheadVisible()
+    onVisibleChanged: {
+        if (visible) {
+            Qt.callLater(syncContentWidth);
+        }
+    }
     onWidthChanged: syncContentWidth()
 }

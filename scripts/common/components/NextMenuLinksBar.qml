@@ -14,6 +14,7 @@ Rectangle {
     border.color: "#2e3746"
     border.width: 1
     radius: 6
+    implicitWidth: 0
     implicitHeight: flowLayout.implicitHeight + 14
 
     Flow {

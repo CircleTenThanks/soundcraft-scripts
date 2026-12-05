@@ -29,6 +29,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 RowLayout {
@@ -56,40 +58,42 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
-                RowLayout {
-                    spacing: 6
+                Label {
+                    height: 30
+                    text: "またはローカル音声ファイル:"
+                    verticalAlignment: Text.AlignVCenter
+                }
 
-                    Label {
-                        text: "またはローカル音声ファイル:"
-                    }
+                TextField {
+                    implicitWidth: 280
+                    enabled: !root.transcribeBridge.busy
+                    placeholderText: "(未指定時は上記オーディオトラックを使用)"
+                    selectByMouse: true
+                    text: root.transcribeBridge.localAudioPath
+                    onEditingFinished: root.transcribeBridge.localAudioPath = text
+                }
 
-                    TextField {
-                        Layout.preferredWidth: 320
-                        enabled: !root.transcribeBridge.busy
-                        placeholderText: "(未指定時は上記オーディオトラックを使用)"
-                        selectByMouse: true
-                        text: root.transcribeBridge.localAudioPath
-                        onEditingFinished: root.transcribeBridge.localAudioPath = text
-                    }
+                Button {
+                    enabled: !root.transcribeBridge.busy
+                    text: "参照..."
+                    onClicked: localAudioDialog.open()
+                }
 
-                    Button {
-                        enabled: !root.transcribeBridge.busy
-                        text: "参照..."
-                        onClicked: localAudioDialog.open()
-                    }
-
-                    Button {
-                        enabled: !root.transcribeBridge.busy && root.transcribeBridge.localAudioPath.length > 0
-                        text: "クリア"
-                        onClicked: root.transcribeBridge.localAudioPath = ""
-                    }
+                Button {
+                    enabled: !root.transcribeBridge.busy && root.transcribeBridge.localAudioPath.length > 0
+                    text: "クリア"
+                    onClicked: root.transcribeBridge.localAudioPath = ""
                 }
             }
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 12
 
                 RowLayout {
@@ -135,6 +139,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 10
 
                 Button {

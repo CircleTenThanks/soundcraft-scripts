@@ -358,7 +358,9 @@ def apply_tempo_markers_to_soundcraft(
         shift_sec = max(0.0, bars_needed * bar_sec - first_time_sec)
 
     clear_session_tempos(client, log_cb=log)
-    client.execute("event.tempo_constant", {"bpm": float(first.bpm)})
+    # event.tempo_constant は start/end 省略時に現在の Edit Selection 位置へ設定するため、
+    # タイムライン選択位置による tick > 0 への複製・重複を防ぐため明示的に at=0 へ設定する
+    client.execute("event.tempo", {"bpm": float(first.bpm), "at": 0})
     client.execute(
         "event.meter",
         {"numerator": int(numerator), "denominator": int(denominator), "at": 0},
@@ -507,7 +509,8 @@ def apply_tempo_events_to_soundcraft(
 
     first = events[0]
     clear_session_tempos(client, log_cb=log)
-    client.execute("event.tempo_constant", {"bpm": float(first.bpm)})
+    # 明示的に at=0 へ設定して Edit Selection 位置への重複マーカー生成を防ぐ
+    client.execute("event.tempo", {"bpm": float(first.bpm), "at": 0})
     log(f"基準テンポを {first.bpm:.2f} BPM に設定しました")
 
     for ev in events[1:]:

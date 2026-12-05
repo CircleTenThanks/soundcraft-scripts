@@ -24,6 +24,8 @@ ColumnLayout {
 
                 Label {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     opacity: 0.8
                     text: "SMF 書き出し→時間伸縮→再取り込み方式でクリップ長とサステイン (CC#64) を保ったまま変換します。"
                     wrapMode: Text.WordWrap
@@ -38,6 +40,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 10
 
                 Repeater {
@@ -70,6 +74,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 10
 
                 RowLayout {
@@ -126,6 +132,8 @@ ColumnLayout {
 
             Label {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 font.pixelSize: 11
                 opacity: 0.78
                 text: "例: PianoTranscription (120 BPM 出力) の MIDI を 129 BPM のセッションへ合わせる場合は「任意テンポから変換」で録音時 BPM に 120.00 を指定します。元トラックはミュートされ、変換済み新規トラックが追加されます。"

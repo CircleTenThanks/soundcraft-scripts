@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from dataclasses import asdict, replace
@@ -13,6 +14,7 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 from scripts.common.midi_utils import CACHE_DIR, render_midi_file_to_wav, write_simple_notes_smf
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.hand_splitter import (
     HandNote,
@@ -47,12 +49,15 @@ class HandSplitBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
+        self._pre_load_snapshot: dict[str, Any] | None = None
 
         self._tracks: list[dict[str, Any]] = []
         self._track_labels: list[str] = ["(MIDIトラック未取得)"]
@@ -209,13 +214,48 @@ class HandSplitBridge(QObject):
             },
         )
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "split_pitch": int(self._split_pitch),
+            "max_span": int(self._max_span),
+            "max_fingers": int(self._max_fingers),
+            "rh_track_name": str(self._rh_track_name),
+            "lh_track_name": str(self._lh_track_name),
+            "mute_source": bool(self._mute_source),
+            "plan": copy.deepcopy(self._plan),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        self._split_pitch = int(snap.get("split_pitch", 60))
+        self._max_span = int(snap.get("max_span", 14))
+        self._max_fingers = int(snap.get("max_fingers", 5))
+        self._rh_track_name = str(snap.get("rh_track_name", "Right Hand"))
+        self._lh_track_name = str(snap.get("lh_track_name", "Left Hand"))
+        self._mute_source = bool(snap.get("mute_source", True))
+        self._plan = copy.deepcopy(snap.get("plan"))
+        self.paramsChanged.emit()
+        if self._plan is not None:
+            self._sync_preview_from_plan()
+        else:
+            self._preview_notes = []
+            self._preview_warnings = []
+            self.previewChanged.emit()
+        self._save_state()
+
     @splitPitch.setter
     def splitPitch(self, value: int) -> None:
         val = max(21, min(108, int(value)))
         if self._split_pitch != val:
-            self._split_pitch = val
+            with undo_scope(
+                self._undo_manager,
+                "split",
+                f"境界音高変更 ({pitch_to_note_name(val)})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._split_pitch = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
             self._save_state()
 
     @Property(str, notify=paramsChanged)
@@ -232,9 +272,16 @@ class HandSplitBridge(QObject):
     def maxSpan(self, value: int) -> None:
         val = max(7, min(24, int(value)))
         if self._max_span != val:
-            self._max_span = val
+            with undo_scope(
+                self._undo_manager,
+                "split",
+                f"最大音域幅変更 ({val}半音)",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._max_span = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(int, notify=paramsChanged)
     def maxFingers(self) -> int:
@@ -245,9 +292,16 @@ class HandSplitBridge(QObject):
     def maxFingers(self, value: int) -> None:
         val = max(1, min(5, int(value)))
         if self._max_fingers != val:
-            self._max_fingers = val
+            with undo_scope(
+                self._undo_manager,
+                "split",
+                f"同時発音指上限変更 ({val}本)",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._max_fingers = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(str, notify=paramsChanged)
     def rhTrackName(self) -> str:
@@ -544,6 +598,8 @@ class HandSplitBridge(QObject):
     def _on_notes_loaded(self, session: Any, track: Any, notes: Any) -> None:
         self._busy = False
         self.busyChanged.emit()
+        before_snap = self._pre_load_snapshot
+        self._pre_load_snapshot = None
         if session is not None and track is not None and notes is not None:
             self._session = session
             self._source_track = track
@@ -556,6 +612,14 @@ class HandSplitBridge(QObject):
                 max_fingers=self._max_fingers,
             )
             self._sync_preview_from_plan()
+            if before_snap is not None:
+                self._undo_manager.push_snapshot(
+                    "split",
+                    "左右手分離を再解析",
+                    before_snap,
+                    self._capture_undo_state(),
+                    self._restore_undo_state,
+                )
 
     @Slot()
     def _on_task_finished(self) -> None:
@@ -685,6 +749,7 @@ class HandSplitBridge(QObject):
         if self._busy:
             return
         self._log_ui("loadAndAnalyze")
+        self._pre_load_snapshot = self._capture_undo_state() if self._plan is not None else None
         if not self._tracks:
             self._log_cb("エラー: 先に「トラック一覧を更新」で MIDI トラックを取得してください。")
             return
@@ -726,10 +791,18 @@ class HandSplitBridge(QObject):
             candidates,
             key=lambda n: abs(n.pitch - pitch) * 400 + abs(n.abs_ticks - abs_ticks),
         )
-        target.hand = "LH" if target.hand == "RH" else "RH"
-        target.overridden = True
-        self._log_ui("toggleNoteAt", f"pitch={target.pitch},hand={target.hand}")
-        self._refresh_warnings_and_summary()
+        new_hand = "LH" if target.hand == "RH" else "RH"
+        with undo_scope(
+            self._undo_manager,
+            "split",
+            f"ノート ({pitch_to_note_name(target.pitch)}) を {new_hand} へ変更",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            target.hand = new_hand
+            target.overridden = True
+            self._refresh_warnings_and_summary()
+        self._log_ui("toggleNoteAt", f"pitch={target.pitch},hand={new_hand}")
 
     @Slot(int, int, str)
     def assignBarRange(self, start_bar: int, end_bar: int, target_hand: str) -> None:
@@ -741,16 +814,23 @@ class HandSplitBridge(QObject):
         e_tick = max(s_tick, end_bar * bpb * TICKS_PER_QUARTER)
         hand_val = "RH" if target_hand == "RH" else "LH"
         changed = 0
-        for n in self._plan.notes:
-            if s_tick <= n.abs_ticks < e_tick:
-                n.hand = hand_val
-                n.overridden = True
-                changed += 1
+        with undo_scope(
+            self._undo_manager,
+            "split",
+            f"小節 {start_bar}〜{end_bar} を {hand_val} へ一括割り当て",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            for n in self._plan.notes:
+                if s_tick <= n.abs_ticks < e_tick:
+                    n.hand = hand_val
+                    n.overridden = True
+                    changed += 1
+            self._refresh_warnings_and_summary()
         self._log_ui("assignBarRange", f"bars={start_bar}-{end_bar},hand={hand_val}")
         self._log_cb(
             f"小節 {start_bar}〜{end_bar} の {changed} ノートを {hand_val} に変更しました。"
         )
-        self._refresh_warnings_and_summary()
 
     @Slot()
     def resetOverrides(self) -> None:
@@ -758,8 +838,15 @@ class HandSplitBridge(QObject):
         if self._plan is None or not self._plan.notes:
             return
         self._log_ui("resetOverrides")
-        self._plan.notes = [replace(n, overridden=False) for n in self._plan.notes]
-        self._recompute_local()
+        with undo_scope(
+            self._undo_manager,
+            "split",
+            "手動の左右手変更をリセット",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._plan.notes = [replace(n, overridden=False) for n in self._plan.notes]
+            self._recompute_local()
         self._log_cb("手動の左右手変更をリセットして自動再分離しました。")
 
     @Slot()

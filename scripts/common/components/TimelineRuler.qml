@@ -33,8 +33,12 @@ Canvas {
     onBeatTimesChanged: requestPaint()
     onBeatsPerBarChanged: requestPaint()
     onDurationSecChanged: requestPaint()
+    onHeightChanged: requestPaint()
+    onVisibleChanged: if (visible)
+        requestPaint()
     onWidthChanged: requestPaint()
     onZoomFactorChanged: requestPaint()
+    Component.onCompleted: requestPaint()
 
     onPaint: {
         const ctx = getContext("2d");

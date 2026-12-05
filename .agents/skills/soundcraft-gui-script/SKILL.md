@@ -37,6 +37,7 @@ scripts/
 1. 1 つの画面に対して 1 つの対応する `.qml` ファイル（`Main.qml`）を同じディレクトリに配置する。
 2. ファイルパス選択やログ表示など汎用的な部品は `scripts/common/components/` の共通コンポーネントを利用する。
 3. ボタン押下時は Python 側の `@Slot` を呼び出すだけにとどめ、ビジネスロジックを QML の JavaScript 内に書かない。
+4. **初期ウィンドウサイズでの横はみ出し防止（必須）**: 初期ウィンドウ幅（`1120px` / サイドバー除外後 `約 850px`）や最小幅（`820px`）で要素が右へ隠れないよう、項目が多い横列には `Flow` を用い、`StackLayout` 配下のビュー、`Flow`、`wrapMode` 付き `Label`、枠付き案内 `Rectangle`、`PlaybackTransportBar` には `Layout.fillWidth: true` と併せて `Layout.preferredWidth: 0`・`Layout.minimumWidth: 0` を設定し、`implicitWidth` 膨張による右切れを防ぐ。変更後は `QT_QPA_PLATFORM=offscreen` で `Main.qml` を起動して全ページの描画幅・右端座標を検証する。
 
 ## 3. 自動整形と静的チェック（必須）
 

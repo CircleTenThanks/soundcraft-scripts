@@ -157,6 +157,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 8
 
                 RowLayout {
@@ -506,6 +508,8 @@ ColumnLayout {
 
             PlaybackTransportBar {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 clickMuted: root.splitBridge.clickMuted
                 clickVolume: root.splitBridge.clickVolume
                 durationSec: root.splitBridge.durationSec

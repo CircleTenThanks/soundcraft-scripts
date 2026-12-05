@@ -61,7 +61,13 @@ ColumnLayout {
                     enabled: !root.tempoBridge.busy
                     highlighted: true
                     text: root.tempoBridge.busy ? "解析中..." : "テンポ解析"
-                    onClicked: root.tempoBridge.analyzeFlac()
+                    onClicked: {
+                        if (root.tempoBridge.durationSec > 0) {
+                            reanalyzeTempoDialog.open();
+                        } else {
+                            root.tempoBridge.analyzeFlac();
+                        }
+                    }
                 }
 
                 RowLayout {
@@ -225,5 +231,23 @@ ColumnLayout {
                 onClicked: root.tempoBridge.applyTempoTrackToSoundCraft()
             }
         }
+    }
+
+    Dialog {
+        id: reanalyzeTempoDialog
+
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        title: "テンポ再解析の確認"
+        width: Math.min(440, Math.max(300, root.width - 40))
+
+        Label {
+            text: "すでにテンポ解析結果・拍調整内容が保持されています。\n「テンポ解析」を再実行して現在の調整内容を上書きしますか？\n（※ 上書き後も上部の「元に戻す (⌘Z)」で復元できます）"
+            width: 360
+            wrapMode: Text.WordWrap
+        }
+
+        onAccepted: root.tempoBridge.analyzeFlac()
     }
 }

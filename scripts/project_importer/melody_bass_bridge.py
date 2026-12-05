@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from dataclasses import asdict
@@ -18,6 +19,7 @@ from scripts.common.midi_utils import (
 )
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.audio_preview import AudioClickPreviewPlayer
 from scripts.project_importer.chord_analyzer import ChordAnalysisResult
 from scripts.project_importer.hand_splitter import pitch_to_note_name
@@ -51,12 +53,15 @@ class MelodyBassBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
+        self._pre_extract_snapshot: dict[str, Any] | None = None
 
         self._tracks: list[dict[str, Any]] = []
         self._track_items: list[dict[str, Any]] = []
@@ -203,10 +208,48 @@ class MelodyBassBridge(QObject):
     def trackItems(self) -> list[dict[str, Any]]:
         return self._track_items
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "melody_min_pitch": int(self._melody_min_pitch),
+            "bass_max_pitch": int(self._bass_max_pitch),
+            "click_role_mode": str(self._click_role_mode),
+            "export_melody": bool(self._export_melody),
+            "export_bass": bool(self._export_bass),
+            "mute_source": bool(self._mute_source),
+            "checked_ids": [int(it["id"]) for it in self._track_items if it.get("checked")],
+            "plan": copy.deepcopy(self._plan),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        self._melody_min_pitch = int(snap.get("melody_min_pitch", 60))
+        self._bass_max_pitch = int(snap.get("bass_max_pitch", 59))
+        self._click_role_mode = str(snap.get("click_role_mode", "cycle"))
+        self._export_melody = bool(snap.get("export_melody", True))
+        self._export_bass = bool(snap.get("export_bass", True))
+        self._mute_source = bool(snap.get("mute_source", False))
+        cset = set(int(x) for x in snap.get("checked_ids", []))
+        for it in self._track_items:
+            it["checked"] = int(it["id"]) in cset
+        self._plan = copy.deepcopy(snap.get("plan"))
+        self.tracksChanged.emit()
+        self.paramsChanged.emit()
+        if self._plan is not None:
+            self._sync_preview_from_plan()
+        else:
+            self.previewChanged.emit()
+        self._save_state()
+
     @Slot(int, bool)
     def setTrackChecked(self, index: int, checked: bool) -> None:
         if 0 <= index < len(self._track_items):
-            self._track_items[index]["checked"] = bool(checked)
+            with undo_scope(
+                self._undo_manager,
+                "melody_bass",
+                f"対象トラック選択変更 ({index + 1})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._track_items[index]["checked"] = bool(checked)
             self._log_ui("setTrackChecked", f"idx={index},checked={checked}")
             self.tracksChanged.emit()
 
@@ -218,9 +261,16 @@ class MelodyBassBridge(QObject):
     def melodyMinPitch(self, value: int) -> None:
         val = max(21, min(108, int(value)))
         if self._melody_min_pitch != val:
-            self._melody_min_pitch = val
+            with undo_scope(
+                self._undo_manager,
+                "melody_bass",
+                f"主旋律下限変更 ({pitch_to_note_name(val)})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._melody_min_pitch = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(str, notify=paramsChanged)
     def melodyMinPitchLabel(self) -> str:
@@ -234,9 +284,16 @@ class MelodyBassBridge(QObject):
     def bassMaxPitch(self, value: int) -> None:
         val = max(21, min(108, int(value)))
         if self._bass_max_pitch != val:
-            self._bass_max_pitch = val
+            with undo_scope(
+                self._undo_manager,
+                "melody_bass",
+                f"ベース上限変更 ({pitch_to_note_name(val)})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._bass_max_pitch = val
+                self._recompute_local()
             self.paramsChanged.emit()
-            self._recompute_local()
 
     @Property(str, notify=paramsChanged)
     def bassMaxPitchLabel(self) -> str:
@@ -662,9 +719,19 @@ class MelodyBassBridge(QObject):
     def _on_plan_loaded(self, plan: Any) -> None:
         self._busy = False
         self.busyChanged.emit()
+        before_snap = self._pre_extract_snapshot
+        self._pre_extract_snapshot = None
         if isinstance(plan, MelodyBassPlan):
             self._plan = plan
             self._sync_preview_from_plan()
+            if before_snap is not None:
+                self._undo_manager.push_snapshot(
+                    "melody_bass",
+                    "主旋律・ベースを再抽出",
+                    before_snap,
+                    self._capture_undo_state(),
+                    self._restore_undo_state,
+                )
             self._log_cb("主旋律・ベース骨格抽出プレビューの準備が完了しました。")
 
     @Slot()
@@ -706,6 +773,7 @@ class MelodyBassBridge(QObject):
             self._log_cb("エラー: 抽出対象の MIDI トラックを 1 つ以上選択してください。")
             return
         self._log_ui("loadAndExtract", f"tracks={selected_ids}")
+        self._pre_extract_snapshot = self._capture_undo_state() if self._plan is not None else None
         port = int(self._get_port())
         mel_min = self._melody_min_pitch
         bass_max = self._bass_max_pitch
@@ -739,14 +807,22 @@ class MelodyBassBridge(QObject):
         order = ["melody", "bass", "exclude"]
         for n in self._plan.notes:
             if n.note_id == note_id:
-                if self._click_role_mode == "cycle":
-                    cur = order.index(n.role) if n.role in order else 0
-                    n.role = order[(cur + 1) % len(order)]
-                else:
-                    n.role = self._click_role_mode
-                n.overridden = True
+                new_role = (
+                    order[(order.index(n.role) + 1) % len(order)]
+                    if (self._click_role_mode == "cycle" and n.role in order)
+                    else (order[0] if self._click_role_mode == "cycle" else self._click_role_mode)
+                )
+                with undo_scope(
+                    self._undo_manager,
+                    "melody_bass",
+                    f"ノート役割変更 ({new_role})",
+                    self._capture_undo_state,
+                    self._restore_undo_state,
+                ):
+                    n.role = new_role
+                    n.overridden = True
+                    self._refresh_validation_after_edit()
                 self._log_ui("handleNoteClick", f"id={note_id},role={n.role}")
-                self._refresh_validation_after_edit()
                 return
 
     @Slot(int, int, str)
@@ -759,23 +835,37 @@ class MelodyBassBridge(QObject):
         lo = (max(1, int(start_bar)) - 1) * tpb
         hi = max(int(start_bar), int(end_bar)) * tpb
         changed = 0
-        for n in self._plan.notes:
-            if lo <= n.abs_ticks < hi:
-                n.role = role
-                n.overridden = True
-                changed += 1
+        with undo_scope(
+            self._undo_manager,
+            "melody_bass",
+            f"小節 {start_bar}〜{end_bar} の役割一括変更 ({role})",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            for n in self._plan.notes:
+                if lo <= n.abs_ticks < hi:
+                    n.role = role
+                    n.overridden = True
+                    changed += 1
+            self._refresh_validation_after_edit()
         self._log_ui("assignBarRangeRole", f"bars={start_bar}-{end_bar},role={role},cnt={changed}")
-        self._refresh_validation_after_edit()
 
     @Slot()
     def resetManualOverrides(self) -> None:
         """手動役割変更を解除して自動再抽出する。"""
         if not self._plan:
             return
-        for n in self._plan.notes:
-            n.overridden = False
+        with undo_scope(
+            self._undo_manager,
+            "melody_bass",
+            "手動役割変更をリセット",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            for n in self._plan.notes:
+                n.overridden = False
+            self._recompute_local()
         self._log_ui("resetManualOverrides")
-        self._recompute_local()
 
     @Slot()
     def applyToSoundCraft(self) -> None:

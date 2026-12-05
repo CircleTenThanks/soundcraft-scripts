@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ from scripts.common.qml_host import run_qml_app
 from scripts.common.session_logger import SessionLogger
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import clear_ui_state, get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.analytics_bridge import LogAnalyticsBridge
 from scripts.project_importer.arrange_bridge import ArrangeGeneratorBridge
 from scripts.project_importer.chord_bridge import ChordAnalysisBridge
@@ -412,6 +414,7 @@ class ProjectImporterBridge(QObject):
     presetSaveNameChanged = Signal()
     volumeChanged = Signal()
     activeMenuChanged = Signal()
+    undoRedoChanged = Signal()
     busyChanged = Signal()
     logTextChanged = Signal()
     startupRestoringChanged = Signal()
@@ -422,6 +425,7 @@ class ProjectImporterBridge(QObject):
     _instrumentsLoaded = Signal(list, list)
     _mediaItemsRestored = Signal(list)
     _startupSubProgress = Signal(int, float, str)
+    _undoManagerChanged = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -445,6 +449,7 @@ class ProjectImporterBridge(QObject):
         self._busy = False
         self._log_text = ""
         self._session_logger = SessionLogger()
+        self.undo_manager = UndoRedoManager()
 
         self._pending_raw_media_items: Any = saved.get("media_items", [])
         self._startup_restoring = True
@@ -465,6 +470,8 @@ class ProjectImporterBridge(QObject):
         self._instrumentsLoaded.connect(self._on_instruments_loaded)
         self._mediaItemsRestored.connect(self._on_media_items_restored)
         self._startupSubProgress.connect(self._on_startup_sub_progress)
+        self.undo_manager.set_on_change(self._undoManagerChanged.emit)
+        self._undoManagerChanged.connect(lambda _menu_id: self.undoRedoChanged.emit())
 
     def _build_restored_media_items(
         self, raw_items: Any, on_progress: Any = None
@@ -723,7 +730,65 @@ class ProjectImporterBridge(QObject):
         if self._active_menu_id != cleaned:
             self._active_menu_id = cleaned
             self.activeMenuChanged.emit()
+            self.undoRedoChanged.emit()
         update_ui_section("app", {"active_menu_id": cleaned})
+
+    def _capture_import_state(self) -> dict[str, Any]:
+        return {
+            "media_items": copy.deepcopy(self._media_items),
+            "selected_instrument_index": int(self._selected_instrument_index),
+            "saved_instrument_label": str(self._saved_instrument_label),
+            "audio_volume_db": float(self._audio_volume_db),
+            "midi_volume_db": float(self._midi_volume_db),
+        }
+
+    def _restore_import_state(self, snap: dict[str, Any]) -> None:
+        self._media_items = copy.deepcopy(snap.get("media_items") or [_empty_media_item()])
+        self._selected_instrument_index = int(snap.get("selected_instrument_index", 0))
+        self._saved_instrument_label = str(snap.get("saved_instrument_label", ""))
+        self._audio_volume_db = float(snap.get("audio_volume_db", -20.0))
+        self._midi_volume_db = float(snap.get("midi_volume_db", 0.0))
+        self.mediaItemsChanged.emit()
+        self.flacPathChanged.emit()
+        self.selectedInstrumentIndexChanged.emit()
+        self.volumeChanged.emit()
+        self._save_importer_state()
+
+    @Property(bool, notify=undoRedoChanged)
+    def canUndoCurrentMenu(self) -> bool:
+        """現在表示中メニューで元に戻す操作が可能かを返す。"""
+        return self.undo_manager.can_undo(self._active_menu_id)
+
+    @Property(bool, notify=undoRedoChanged)
+    def canRedoCurrentMenu(self) -> bool:
+        """現在表示中メニューで進める（やり直し）操作が可能かを返す。"""
+        return self.undo_manager.can_redo(self._active_menu_id)
+
+    @Property(str, notify=undoRedoChanged)
+    def undoCurrentMenuLabel(self) -> str:
+        """現在メニューの次に元に戻す操作の説明ラベルを返す。"""
+        return self.undo_manager.undo_label(self._active_menu_id)
+
+    @Property(str, notify=undoRedoChanged)
+    def redoCurrentMenuLabel(self) -> str:
+        """現在メニューの次に進める（やり直し）操作の説明ラベルを返す。"""
+        return self.undo_manager.redo_label(self._active_menu_id)
+
+    @Slot()
+    def undoActiveMenu(self) -> None:
+        """現在表示中メニューの直前操作を 1 つ元に戻す。"""
+        label = self.undo_manager.undo(self._active_menu_id)
+        if label:
+            self.logUiAction("Main", "undoActiveMenu", f"{self._active_menu_id}:{label}")
+            self._append_log(f"元に戻しました: {label}")
+
+    @Slot()
+    def redoActiveMenu(self) -> None:
+        """現在表示中メニューで元に戻した操作を 1 つ進める（やり直す）。"""
+        label = self.undo_manager.redo(self._active_menu_id)
+        if label:
+            self.logUiAction("Main", "redoActiveMenu", f"{self._active_menu_id}:{label}")
+            self._append_log(f"進めました（やり直し）: {label}")
 
     @Slot(str, result=list)
     def nextMenusFor(self, menu_id: str) -> list[dict[str, str]]:
@@ -820,8 +885,15 @@ class ProjectImporterBridge(QObject):
     @selectedInstrumentIndex.setter
     def selectedInstrumentIndex(self, value: int) -> None:
         if 0 <= value < len(self._instrument_options) and self._selected_instrument_index != value:
-            self._selected_instrument_index = value
-            self._saved_instrument_label = self._instrument_labels[value]
+            with undo_scope(
+                self.undo_manager,
+                "import",
+                f"音源変更 ({self._instrument_labels[value]})",
+                self._capture_import_state,
+                self._restore_import_state,
+            ):
+                self._selected_instrument_index = value
+                self._saved_instrument_label = self._instrument_labels[value]
             self.selectedInstrumentIndexChanged.emit()
             self._save_importer_state()
 
@@ -916,7 +988,14 @@ class ProjectImporterBridge(QObject):
     def addMediaRow(self) -> None:
         """素材ファイル入力行を 1 行追加する。"""
         self._session_logger.log_ui_action("素材インポート", "addMediaRow")
-        self._media_items.append(_empty_media_item())
+        with undo_scope(
+            self.undo_manager,
+            "import",
+            "素材行を追加",
+            self._capture_import_state,
+            self._restore_import_state,
+        ):
+            self._media_items.append(_empty_media_item())
         self.mediaItemsChanged.emit()
         self._save_importer_state()
 
@@ -926,10 +1005,17 @@ class ProjectImporterBridge(QObject):
         if not (0 <= index < len(self._media_items)):
             return
         self._session_logger.log_ui_action("素材インポート", "removeMediaRow", f"index={index}")
-        if len(self._media_items) <= 1:
-            self._media_items[0] = _empty_media_item()
-        else:
-            self._media_items.pop(index)
+        with undo_scope(
+            self.undo_manager,
+            "import",
+            f"素材行 {index + 1} を削除",
+            self._capture_import_state,
+            self._restore_import_state,
+        ):
+            if len(self._media_items) <= 1:
+                self._media_items[0] = _empty_media_item()
+            else:
+                self._media_items.pop(index)
         self.mediaItemsChanged.emit()
         self.flacPathChanged.emit()
         self._save_importer_state()
@@ -939,7 +1025,14 @@ class ProjectImporterBridge(QObject):
         """指定行のファイルパスを設定し、種別・トラック情報を更新する。"""
         if not (0 <= index < len(self._media_items)):
             return
-        self._media_items[index] = self._build_media_item(new_path)
+        with undo_scope(
+            self.undo_manager,
+            "import",
+            f"素材ファイル変更 ({Path(new_path).name or '未選択'})",
+            self._capture_import_state,
+            self._restore_import_state,
+        ):
+            self._media_items[index] = self._build_media_item(new_path)
         self.mediaItemsChanged.emit()
         self.flacPathChanged.emit()
         self._save_importer_state()
@@ -951,7 +1044,14 @@ class ProjectImporterBridge(QObject):
             return
         track_items = self._media_items[item_index].get("trackItems", [])
         if 0 <= track_index < len(track_items):
-            track_items[track_index]["editedName"] = new_name
+            with undo_scope(
+                self.undo_manager,
+                "import",
+                f"トラック名変更 ({new_name})",
+                self._capture_import_state,
+                self._restore_import_state,
+            ):
+                track_items[track_index]["editedName"] = new_name
             self._save_importer_state()
 
     @Slot()
@@ -1081,7 +1181,14 @@ class ProjectImporterBridge(QObject):
     def audioVolumeDb(self, value: float) -> None:
         val = max(-144.0, min(12.0, float(value)))
         if abs(self._audio_volume_db - val) > 1e-6:
-            self._audio_volume_db = val
+            with undo_scope(
+                self.undo_manager,
+                "import",
+                f"音声音量変更 ({val:.1f} dB)",
+                self._capture_import_state,
+                self._restore_import_state,
+            ):
+                self._audio_volume_db = val
             self.volumeChanged.emit()
             self._save_importer_state()
 
@@ -1094,7 +1201,14 @@ class ProjectImporterBridge(QObject):
     def midiVolumeDb(self, value: float) -> None:
         val = max(-144.0, min(12.0, float(value)))
         if abs(self._midi_volume_db - val) > 1e-6:
-            self._midi_volume_db = val
+            with undo_scope(
+                self.undo_manager,
+                "import",
+                f"MIDI 音量変更 ({val:.1f} dB)",
+                self._capture_import_state,
+                self._restore_import_state,
+            ):
+                self._midi_volume_db = val
             self.volumeChanged.emit()
             self._save_importer_state()
 
@@ -1102,6 +1216,7 @@ class ProjectImporterBridge(QObject):
     def resetSavedUiState(self) -> None:
         """保存済みの前回設定を初期状態へリセットする。"""
         clear_ui_state()
+        self.undo_manager.clear()
         self._port = 7801
         self._media_items = [_empty_media_item()]
         self._selected_instrument_index = 0
@@ -1204,27 +1319,32 @@ def main() -> int:
         get_port_callback=lambda: bridge.port,
         get_flac_callback=lambda: bridge.flacPath,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     sync_bridge = TrackSyncBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     split_bridge = HandSplitBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     chord_bridge = ChordAnalysisBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         get_flac_callback=lambda: bridge.flacPath,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     quantize_bridge = MidiQuantizeBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     dataset_bridge = DatasetBridge(
         log_callback=bridge._append_log,
@@ -1240,16 +1360,19 @@ def main() -> int:
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     melody_bass_bridge = MelodyBassBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     velocity_bridge = VelocityApplyBridge(
         log_callback=bridge._append_log,
         get_port_callback=lambda: bridge.port,
         ui_log_callback=bridge.logUiAction,
+        undo_manager=bridge.undo_manager,
     )
     musicxml_bridge = MusicXmlExportBridge(
         log_callback=bridge._append_log,

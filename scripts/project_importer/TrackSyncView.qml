@@ -12,7 +12,7 @@ ColumnLayout {
 
     GroupBox {
         Layout.fillWidth: true
-        title: "同期対象トラック選択（調整対象は複数選択してミックス比較）"
+        title: "同期対象トラック選択（同時に鳴らすパートをセットで選択）"
 
         ColumnLayout {
             anchors.fill: parent
@@ -59,6 +59,8 @@ ColumnLayout {
 
                 Flow {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     spacing: 10
 
                     Repeater {
@@ -78,6 +80,30 @@ ColumnLayout {
                     }
                 }
             }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
+                border.color: "#B8D0E8"
+                border.width: 1
+                color: "#F0F6FC"
+                implicitHeight: guidanceLabel.implicitHeight + 12
+                radius: 4
+
+                Label {
+                    id: guidanceLabel
+
+                    anchors.left: parent.left
+                    anchors.margins: 6
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    color: "#2B3A4A"
+                    font.pixelSize: 12
+                    text: "※ 右手 (Right Hand)＋左手 (Left Hand) など、同じ構成で同時に鳴る演奏セットをまとめてチェックしてください。\n関係ない別トラックを混ぜたり、すでに分割・同期済みのトラックを単独で再同期すると二重に分割されます。間違えた場合は下の「直前の同期を元に戻す」で復元してからやり直してください。"
+                    wrapMode: Text.WordWrap
+                }
+            }
         }
     }
 
@@ -91,6 +117,8 @@ ColumnLayout {
 
             Flow {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 0
                 spacing: 10
 
                 RowLayout {
@@ -179,26 +207,49 @@ ColumnLayout {
         }
     }
 
-    RowLayout {
+    ColumnLayout {
         Layout.fillWidth: true
-        spacing: 12
+        Layout.minimumWidth: 0
+        Layout.preferredWidth: 0
+        spacing: 4
 
-        Button {
-            enabled: !root.syncBridge.busy
-            highlighted: true
-            text: root.syncBridge.busy ? "処理中..." : "1 拍ごとの類似度解析 (Dry-Run)"
-            onClicked: root.syncBridge.analyzeSync()
-        }
-
-        Item {
+        Label {
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: 0
+            color: "#4A5568"
+            elide: Text.ElideRight
+            font.pixelSize: 11
+            maximumLineCount: 1
+            text: root.syncBridge.canUndoSync ? "復元可能: " + root.syncBridge.undoSummary : ""
+            visible: root.syncBridge.canUndoSync
         }
 
-        Button {
-            enabled: !root.syncBridge.busy && root.syncBridge.hasPlan
-            highlighted: true
-            text: "SoundCraft に同期を反映"
-            onClicked: root.syncBridge.applySyncToSoundCraft()
+        Flow {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: 0
+            spacing: 10
+
+            Button {
+                enabled: !root.syncBridge.busy
+                highlighted: true
+                text: root.syncBridge.busy ? "処理中..." : "1 拍ごとの類似度解析 (Dry-Run)"
+                onClicked: root.syncBridge.analyzeSync()
+            }
+
+            Button {
+                enabled: !root.syncBridge.busy && root.syncBridge.canUndoSync
+                text: "直前の同期を元に戻す"
+                onClicked: root.syncBridge.undoLastSync()
+            }
+
+            Button {
+                enabled: !root.syncBridge.busy && root.syncBridge.hasPlan
+                highlighted: true
+                text: "SoundCraft に同期を反映"
+                onClicked: root.syncBridge.applySyncToSoundCraft()
+            }
         }
     }
 }

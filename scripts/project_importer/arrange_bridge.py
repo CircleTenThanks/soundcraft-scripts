@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from typing import Any
 
@@ -12,6 +13,7 @@ from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 from scripts.common.midi_utils import CACHE_DIR, WORK_DIR, render_midi_file_to_wav
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.arrange_generator import (
     ArrangementPlan,
     apply_arrangement_to_soundcraft,
@@ -44,12 +46,15 @@ class ArrangeGeneratorBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
+        self._pre_generate_snapshot: dict[str, Any] | None = None
 
         self._store = PatternDatasetStore()
         self._session: dict[str, Any] = {}
@@ -324,10 +329,37 @@ class ArrangeGeneratorBridge(QObject):
         self._player.set_click_volume(self._click_volume, self._click_muted)
         self._player.set_overlay_enabled(self._play_with_arrange, self._arrange_volume)
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "include_melody": bool(self._include_melody),
+            "include_bass": bool(self._include_bass),
+            "apply_cleanup": bool(self._apply_cleanup),
+            "apply_hand_split": bool(self._apply_hand_split),
+            "selected_segment_index": int(self._selected_segment_index),
+            "plan": copy.deepcopy(self._plan),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        self._include_melody = bool(snap.get("include_melody", True))
+        self._include_bass = bool(snap.get("include_bass", True))
+        self._apply_cleanup = bool(snap.get("apply_cleanup", True))
+        self._apply_hand_split = bool(snap.get("apply_hand_split", True))
+        self._plan = copy.deepcopy(snap.get("plan"))
+        n = len(self._plan.segment_plans) if self._plan else 0
+        sel = int(snap.get("selected_segment_index", 0))
+        self._selected_segment_index = sel if 0 <= sel < n else (0 if n > 0 else -1)
+        self._refresh_preview_audio()
+        self.selectionChanged.emit()
+        self.planChanged.emit()
+        self.playbackChanged.emit()
+        self._save_state()
+
     @Slot(object, str)
     def _on_generation_done(self, plan: Any, err: str) -> None:
         self._busy = False
         self.busyChanged.emit()
+        before_snap = self._pre_generate_snapshot
+        self._pre_generate_snapshot = None
         if err:
             self._log_cb(f"アレンジ生成エラー: {err}")
             return
@@ -335,6 +367,14 @@ class ArrangeGeneratorBridge(QObject):
             self._plan = plan
             self._selected_segment_index = 0 if plan.segment_plans else -1
             self._refresh_preview_audio()
+            if before_snap is not None:
+                self._undo_manager.push_snapshot(
+                    "arrange_gen",
+                    "ピアノアレンジを再生成",
+                    before_snap,
+                    self._capture_undo_state(),
+                    self._restore_undo_state,
+                )
             self.planChanged.emit()
             self.selectionChanged.emit()
             self.playbackChanged.emit()
@@ -415,7 +455,14 @@ class ArrangeGeneratorBridge(QObject):
     def includeMelodySkeleton(self, value: bool) -> None:
         v = bool(value)
         if self._include_melody != v:
-            self._include_melody = v
+            with undo_scope(
+                self._undo_manager,
+                "arrange_gen",
+                "主旋律骨格オプション切替",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._include_melody = v
             self.selectionChanged.emit()
             self._save_state()
 
@@ -427,7 +474,14 @@ class ArrangeGeneratorBridge(QObject):
     def includeBassSkeleton(self, value: bool) -> None:
         v = bool(value)
         if self._include_bass != v:
-            self._include_bass = v
+            with undo_scope(
+                self._undo_manager,
+                "arrange_gen",
+                "ベース骨格オプション切替",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._include_bass = v
             self.selectionChanged.emit()
             self._save_state()
 
@@ -439,7 +493,14 @@ class ArrangeGeneratorBridge(QObject):
     def applyCleanup(self, value: bool) -> None:
         v = bool(value)
         if self._apply_cleanup != v:
-            self._apply_cleanup = v
+            with undo_scope(
+                self._undo_manager,
+                "arrange_gen",
+                "クリーンアップ自動適用切替",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._apply_cleanup = v
             self.selectionChanged.emit()
             self._save_state()
 
@@ -451,7 +512,14 @@ class ArrangeGeneratorBridge(QObject):
     def applyHandSplit(self, value: bool) -> None:
         v = bool(value)
         if self._apply_hand_split != v:
-            self._apply_hand_split = v
+            with undo_scope(
+                self._undo_manager,
+                "arrange_gen",
+                "左右手分離オプション切替",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._apply_hand_split = v
             self.selectionChanged.emit()
             self._save_state()
 
@@ -635,6 +703,7 @@ class ArrangeGeneratorBridge(QObject):
         if self._busy or not self._prereq_ok:
             return
         self._log_ui("generateArrangement")
+        self._pre_generate_snapshot = self._capture_undo_state() if self._plan is not None else None
         aid = int(self._audio_tracks[self._sel_audio]["id"])
         mid = int(self._midi_tracks[self._sel_melody]["id"])
         bid = int(self._midi_tracks[self._sel_bass]["id"])
@@ -683,15 +752,22 @@ class ArrangeGeneratorBridge(QObject):
         sp = self._plan.segment_plans[seg_index]
         if not (0 <= cand_index < len(sp.candidates)):
             return
-        sp.selected_candidate_index = int(cand_index)
-        rebuild_arrangement_notes(
-            self._plan,
-            include_melody_skeleton=self._include_melody,
-            include_bass_skeleton=self._include_bass,
-            apply_cleanup=self._apply_cleanup,
-            apply_hand_split=self._apply_hand_split,
-        )
-        self._refresh_preview_audio()
+        with undo_scope(
+            self._undo_manager,
+            "arrange_gen",
+            f"区間 {seg_index + 1} パターン変更",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            sp.selected_candidate_index = int(cand_index)
+            rebuild_arrangement_notes(
+                self._plan,
+                include_melody_skeleton=self._include_melody,
+                include_bass_skeleton=self._include_bass,
+                apply_cleanup=self._apply_cleanup,
+                apply_hand_split=self._apply_hand_split,
+            )
+            self._refresh_preview_audio()
         self.planChanged.emit()
         self.selectionChanged.emit()
         self._log_ui("replaceSegmentCandidate", f"seg={seg_index + 1},cand={cand_index + 1}")

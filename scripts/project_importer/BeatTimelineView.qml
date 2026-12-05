@@ -45,8 +45,15 @@ Item {
     onSelectedMarkerIndexChanged: tempoCanvas.requestPaint()
     onTempoMarkersChanged: tempoCanvas.requestPaint()
     onTimeSignatureTextChanged: sigCanvas.requestPaint()
+    onVisibleChanged: {
+        if (visible) {
+            Qt.callLater(repaintAll);
+        }
+    }
     onWaveformPeaksChanged: waveCanvas.requestPaint()
     onZoomFactorChanged: repaintAll()
+
+    Component.onCompleted: Qt.callLater(repaintAll)
 
     RowLayout {
         anchors.fill: parent
@@ -55,6 +62,9 @@ Item {
         // 左側固定ヘッダー列（+ / - ボタンや拍子表示を常に左端に固定表示）
         ColumnLayout {
             Layout.fillHeight: true
+            Layout.fillWidth: false
+            Layout.maximumWidth: 96
+            Layout.minimumWidth: 96
             Layout.preferredWidth: 96
             spacing: 0
 
@@ -181,7 +191,10 @@ Item {
                 id: timelineContainer
 
                 height: Math.max(230, scrollView.height - 16)
-                width: Math.min(32000, Math.max(100, scrollView.width, scrollView.width * root.zoomFactor))
+                width: {
+                    const baseW = scrollView.availableWidth > 0 ? scrollView.availableWidth : scrollView.width;
+                    return Math.min(32000, Math.max(100, baseW, baseW * root.zoomFactor));
+                }
                 onWidthChanged: scrollView.syncContentWidth()
 
                 Column {
@@ -214,6 +227,11 @@ Item {
                         height: 28
                         renderTarget: Canvas.Image
                         width: timelineCol.width
+                        Component.onCompleted: requestPaint()
+                        onHeightChanged: requestPaint()
+                        onVisibleChanged: if (visible)
+                            requestPaint()
+                        onWidthChanged: requestPaint()
 
                         onPaint: {
                             const ctx = getContext("2d");
@@ -267,6 +285,11 @@ Item {
                         height: 34
                         renderTarget: Canvas.Image
                         width: timelineCol.width
+                        Component.onCompleted: requestPaint()
+                        onHeightChanged: requestPaint()
+                        onVisibleChanged: if (visible)
+                            requestPaint()
+                        onWidthChanged: requestPaint()
 
                         function findMarkerAt(px) {
                             if (root.durationSec <= 0 || !root.tempoMarkers) {
@@ -408,6 +431,11 @@ Item {
                         height: Math.max(130, timelineCol.height - rulerCanvas.height - sigCanvas.height - tempoCanvas.height)
                         renderTarget: Canvas.Image
                         width: timelineCol.width
+                        Component.onCompleted: requestPaint()
+                        onHeightChanged: requestPaint()
+                        onVisibleChanged: if (visible)
+                            requestPaint()
+                        onWidthChanged: requestPaint()
 
                         function findNearestDownbeatIndex(px) {
                             if (root.durationSec <= 0 || !root.beatTimes) {

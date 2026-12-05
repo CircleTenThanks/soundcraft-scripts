@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 from scripts.common.midi_utils import CACHE_DIR, WORK_DIR
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.audio_preview import (
     AudioClickPreviewPlayer,
     ChordPreviewPlayer,
@@ -31,6 +33,7 @@ from scripts.project_importer.chord_analyzer import (
     build_chord_name_from_parts,
     chord_name_to_midi_pitches,
     chord_preview_midi_notes,
+    collect_tracks_midi_notes_sec,
     compute_chord_suspect_scores,
     find_similar_confirmed_chords,
     parse_chord_to_editor_parts,
@@ -73,6 +76,7 @@ class ChordAnalysisBridge(QObject):
 
     tracksChanged = Signal()
     selectedAudioTrackChanged = Signal()
+    midiTracksSelectionChanged = Signal()
     analysisChanged = Signal()
     segmentsChanged = Signal()
     selectionChanged = Signal()
@@ -82,7 +86,7 @@ class ChordAnalysisBridge(QObject):
     playbackChanged = Signal()
     busyChanged = Signal()
 
-    _tracksLoaded = Signal(list)
+    _tracksLoaded = Signal(object)
     _analysisDone = Signal(object, str)
     _taskFinished = Signal()
     _deferredRestoreReady = Signal(object, object)
@@ -94,6 +98,7 @@ class ChordAnalysisBridge(QObject):
         get_port_callback: Any,
         get_flac_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -101,10 +106,12 @@ class ChordAnalysisBridge(QObject):
         self._get_port = get_port_callback
         self._get_flac = get_flac_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
 
         self._audio_tracks: list[dict[str, Any]] = []
         self._audio_track_labels: list[str] = ["(オーディオトラック未取得)"]
         self._selected_audio_track_index = 0
+        self._midi_track_items: list[dict[str, Any]] = []
 
         saved = get_ui_section("chord")
         self._restoring = True
@@ -115,6 +122,12 @@ class ChordAnalysisBridge(QObject):
             if saved.get("selected_audio_track_id") is not None
             else None
         )
+        self._restored_midi_track_ids: set[int] = {
+            int(x)
+            for x in saved.get("selected_midi_track_ids", [])
+            if isinstance(x, (int, float, str))
+        }
+        self._has_restored_midi_tracks = "selected_midi_track_ids" in saved
         self._assistant_tab_index = int(saved.get("assistant_tab_index", 0))
         if self._assistant_tab_index not in {0, 1, 2}:
             self._assistant_tab_index = 0
@@ -128,7 +141,9 @@ class ChordAnalysisBridge(QObject):
         self._editor_tensions: list[str] = []
         self._editor_bass_index = 0
         self._copied_chord: str = str(saved.get("copied_chord", ""))
-        self._undo_stack: list[tuple[list[ChordSegment], int, int]] = []
+        self._pre_replace_snapshot: dict[str, Any] | None = None
+        self._pre_replace_label: str = ""
+        self._loaded_audio_path: str = ""
         self._editor_history: list[dict[str, Any]] = []
         self._editor_history_pos = -1
 
@@ -166,6 +181,7 @@ class ChordAnalysisBridge(QObject):
         self.assistantTabChanged.connect(self._save_state)
         self.splitModeChanged.connect(self._save_state)
         self.selectedAudioTrackChanged.connect(self._save_state)
+        self.midiTracksSelectionChanged.connect(self._save_state)
 
     def restoreDeferredState(self, on_done: Any = None, on_progress: Any = None) -> None:
         """起動表示後に大容量 autosave JSON・音声・和音オーバーレイをバックグラウンドで復元する。"""
@@ -269,6 +285,12 @@ class ChordAnalysisBridge(QObject):
             sel_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
         elif self._restored_audio_track_id is not None:
             sel_tid = self._restored_audio_track_id
+        if self._midi_track_items:
+            checked_midi_ids = [
+                int(item["id"]) for item in self._midi_track_items if item.get("checked")
+            ]
+        else:
+            checked_midi_ids = sorted(self._restored_midi_track_ids)
         update_ui_section(
             "chord",
             {
@@ -281,6 +303,7 @@ class ChordAnalysisBridge(QObject):
                 "play_with_chords": self._play_with_chords,
                 "chord_overlay_volume": self._chord_overlay_volume,
                 "selected_audio_track_id": sel_tid,
+                "selected_midi_track_ids": checked_midi_ids,
                 "selected_segment_index": self._selected_segment_index,
                 "assistant_tab_index": self._assistant_tab_index,
                 "copied_chord": self._copied_chord,
@@ -303,13 +326,27 @@ class ChordAnalysisBridge(QObject):
         self._playing = playing
         self.playbackChanged.emit()
 
-    @Slot(list)
-    def _on_tracks_loaded(self, tracks: list[dict[str, Any]]) -> None:
+    @Slot(object)
+    def _on_tracks_loaded(self, payload: Any) -> None:
+        if isinstance(payload, dict):
+            tracks = list(payload.get("audio", []))
+            midi_tracks = list(payload.get("midi", []))
+        else:
+            tracks = list(payload or [])
+            midi_tracks = []
+
         prev_tid: int | None = None
         if 0 <= self._selected_audio_track_index < len(self._audio_tracks):
             prev_tid = int(self._audio_tracks[self._selected_audio_track_index]["id"])
         elif self._restored_audio_track_id is not None:
             prev_tid = self._restored_audio_track_id
+
+        had_prev_midi = len(self._midi_track_items) > 0
+        prev_midi_checked = (
+            {int(item["id"]) for item in self._midi_track_items if item.get("checked")}
+            if had_prev_midi
+            else self._restored_midi_track_ids
+        )
 
         self._audio_tracks = tracks
         if tracks:
@@ -327,16 +364,42 @@ class ChordAnalysisBridge(QObject):
             else:
                 self._audio_track_labels = ["(オーディオトラックなし)"]
             self._selected_audio_track_index = 0
+
+        self._midi_track_items = [
+            {
+                "id": int(t["id"]),
+                "name": str(t["name"]),
+                "kind": str(t.get("kind", "instrument")),
+                "muted": bool(t.get("muted", False)),
+                "checked": (
+                    int(t["id"]) in prev_midi_checked
+                    if (had_prev_midi or self._has_restored_midi_tracks)
+                    else False
+                ),
+            }
+            for t in midi_tracks
+        ]
         self.tracksChanged.emit()
         self.selectedAudioTrackChanged.emit()
-        self._log_cb(f"コード検出タブ用オーディオトラック一覧を取得しました（{len(tracks)} 件）。")
+        self.midiTracksSelectionChanged.emit()
+        self._log_cb(
+            f"コード検出タブ用トラック一覧を取得しました"
+            f"（オーディオ {len(tracks)} 件 / MIDI {len(midi_tracks)} 件）。"
+        )
 
     @Slot(object, str)
     def _on_analysis_done(self, result: ChordAnalysisResult | None, target_path: str) -> None:
         self._busy = False
         self.busyChanged.emit()
         if result is None:
+            self._pre_replace_snapshot = None
+            self._pre_replace_label = ""
             return
+
+        before_snap = self._pre_replace_snapshot
+        before_label = self._pre_replace_label or "コード再検出"
+        self._pre_replace_snapshot = None
+        self._pre_replace_label = ""
 
         self._result = result
         self._selected_segment_index = 0 if result.segments else -1
@@ -345,11 +408,17 @@ class ChordAnalysisBridge(QObject):
         try:
             if target_path and Path(target_path).is_file():
                 self._audio_player.load_audio(target_path, result.beat_times)
+                self._loaded_audio_path = target_path
                 self._rebuild_chord_overlay()
         except Exception as exc:
             self._log_cb(f"警告: 試聴用オーディオ読み込みに失敗しました: {exc}")
 
         self._playhead_sec = 0.0
+        if before_snap is not None:
+            after_snap = self._capture_undo_state()
+            self._undo_manager.push_snapshot(
+                "chord", before_label, before_snap, after_snap, self._restore_undo_state
+            )
         self.analysisChanged.emit()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
@@ -373,6 +442,27 @@ class ChordAnalysisBridge(QObject):
         if 0 <= value < len(self._audio_track_labels) and self._selected_audio_track_index != value:
             self._selected_audio_track_index = value
             self.selectedAudioTrackChanged.emit()
+
+    @Property("QVariantList", notify=tracksChanged)
+    def midiTrackItems(self) -> list[dict[str, Any]]:
+        """併用可能な MIDI/Instrument トラック一覧（チェック状態付き）。"""
+        return self._midi_track_items
+
+    @Property(int, notify=midiTracksSelectionChanged)
+    def selectedMidiTrackCount(self) -> int:
+        """チェック中の併用 MIDI トラック数。"""
+        return sum(1 for item in self._midi_track_items if item.get("checked"))
+
+    @Slot(int, bool)
+    def setMidiTrackChecked(self, index: int, checked: bool) -> None:
+        """併用 MIDI トラックのチェック状態を更新する。"""
+        if 0 <= index < len(self._midi_track_items):
+            self._midi_track_items[index]["checked"] = bool(checked)
+            self.midiTracksSelectionChanged.emit()
+            self._log_ui(
+                "setMidiTrackChecked",
+                f"track={self._midi_track_items[index].get('name', index)},checked={checked}",
+            )
 
     @Property(float, notify=analysisChanged)
     def durationSec(self) -> float:
@@ -433,6 +523,7 @@ class ChordAnalysisBridge(QObject):
                     "startBeat": seg.start_beat,
                     "endBeat": seg.end_beat,
                     "chord": seg.chord,
+                    "prePredictChord": str(seg.pre_predict_chord or seg.original_chord),
                     "confidence": seg.confidence,
                     "barLabel": _format_beat_label(seg.start_beat, bpb),
                     "isLocked": idx <= bound,
@@ -477,6 +568,29 @@ class ChordAnalysisBridge(QObject):
     def selectedSegmentChord(self) -> str:
         seg = self._get_selected_segment()
         return seg.chord if seg else ""
+
+    @Property(bool, notify=selectionChanged)
+    def selectedSegmentPredictedByEdit(self) -> bool:
+        """選択中区間が編集傾向の先読みによって変更・分割されているかどうか。"""
+        seg = self._get_selected_segment()
+        if seg is None or not self._result:
+            return False
+        return bool(
+            seg.predicted_by_edit and self._selected_segment_index > self._result.edited_until_index
+        )
+
+    @Property(str, notify=selectionChanged)
+    def selectedSegmentPrePredictChord(self) -> str:
+        """選択中区間の先読み適用前に検出されていた元のコード名を返す。"""
+        seg = self._get_selected_segment()
+        if seg is None:
+            return ""
+        return str(seg.pre_predict_chord or seg.original_chord or seg.chord)
+
+    @Property(bool, notify=analysisChanged)
+    def usedMidiAnalysis(self) -> bool:
+        """現在の解析結果で併用 MIDI トラックが使用されたかどうかを返す。"""
+        return bool(self._result and self._result.used_midi)
 
     @Property(str, notify=selectionChanged)
     def selectedSegmentTimeLabel(self) -> str:
@@ -584,7 +698,7 @@ class ChordAnalysisBridge(QObject):
             cands = recommend_next_chords_from_context(self._result, self._selected_segment_index)
         else:
             cands = seg.detected_candidates
-        return [
+        items = [
             {
                 "chord": c.chord,
                 "score": c.score,
@@ -593,6 +707,29 @@ class ChordAnalysisBridge(QObject):
             }
             for c in cands
         ]
+        pre_chord = str(seg.pre_predict_chord or seg.original_chord).strip()
+        if (
+            self._assistant_tab_index == 0
+            and seg.predicted_by_edit
+            and pre_chord
+            and pre_chord != seg.chord
+        ):
+            existing_idx = next((i for i, it in enumerate(items) if it["chord"] == pre_chord), -1)
+            if existing_idx >= 0:
+                matched = items.pop(existing_idx)
+                matched["reason"] = "★ 先読み前の検出コード（クリック試聴 / 適用で確定）"
+                items.insert(0, matched)
+            else:
+                items.insert(
+                    0,
+                    {
+                        "chord": pre_chord,
+                        "score": max(0.75, float(seg.confidence)),
+                        "barColor": "#a78bfa",
+                        "reason": "★ 先読み前の検出コード（クリック試聴 / 適用で確定）",
+                    },
+                )
+        return items
 
     @Property("QVariantList", notify=selectionChanged)
     def similarConfirmedProposals(self) -> list[dict[str, Any]]:
@@ -615,8 +752,35 @@ class ChordAnalysisBridge(QObject):
 
     @Property(bool, notify=selectionChanged)
     def canUndoEdit(self) -> bool:
-        """直前のコード・境界編集を取り消せるかどうかを返す。"""
-        return bool(self._undo_stack)
+        """直前のコード・境界編集・再検出を取り消せるかどうかを返す。"""
+        return self._undo_manager.can_undo("chord")
+
+    @Property(bool, notify=selectionChanged)
+    def canRedoEdit(self) -> bool:
+        """取り消したコード・境界編集を進め（やり直し）できるかどうかを返す。"""
+        return self._undo_manager.can_redo("chord")
+
+    @Property(bool, notify=segmentsChanged)
+    def hasExistingResult(self) -> bool:
+        """既にコード解析・編集結果が存在するかを返す。"""
+        return bool(self._result and self._result.segments)
+
+    @Property(int, notify=segmentsChanged)
+    def segmentCount(self) -> int:
+        """現在の総コード区間数を返す。"""
+        return len(self._result.segments) if self._result else 0
+
+    @Property(int, notify=segmentsChanged)
+    def confirmedSegmentCount(self) -> int:
+        """現在の確定済み境界以内の区間数を返す。"""
+        if not self._result or self._result.edited_until_index < 0:
+            return 0
+        return min(len(self._result.segments), self._result.edited_until_index + 1)
+
+    @Property(bool, notify=segmentsChanged)
+    def hasReanalyzeBackup(self) -> bool:
+        """再検出・復元前に自動保存されたバックアップファイルが存在するかを返す。"""
+        return self._latest_backup_file() is not None
 
     @Property(str, notify=selectionChanged)
     def copiedChord(self) -> str:
@@ -652,18 +816,75 @@ class ChordAnalysisBridge(QObject):
         self._log_ui("pasteChordToSegment", f"seg={seg_index + 1},chord={self._copied_chord}")
         self.applyChordToSelectedSegment(self._copied_chord)
 
-    def _push_undo_snapshot(self) -> None:
-        if not self._result:
+    def _backup_dir(self) -> Path:
+        return CACHE_DIR / "backups"
+
+    def _latest_backup_file(self) -> Path | None:
+        bdir = self._backup_dir()
+        if not bdir.is_dir():
+            return None
+        files = sorted(bdir.glob("chord_before_reanalyze_*.json"), reverse=True)
+        return files[0] if files else None
+
+    def _save_reanalyze_backup(self, action_label: str, *, write_file: bool = True) -> None:
+        """再検出や上書き読込の直前に現在状態をメモリ履歴と世代バックアップ JSON へ退避する。"""
+        if not self._result or not self._result.segments:
+            self._pre_replace_snapshot = None
+            self._pre_replace_label = ""
             return
-        self._undo_stack.append(
-            (
-                copy.deepcopy(self._result.segments),
-                int(self._result.edited_until_index),
-                int(self._selected_segment_index),
-            )
-        )
-        if len(self._undo_stack) > 30:
-            self._undo_stack.pop(0)
+        self._pre_replace_snapshot = self._capture_undo_state()
+        self._pre_replace_label = action_label
+        if not write_file:
+            return
+        try:
+            bdir = self._backup_dir()
+            bdir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:20]
+            out = bdir / f"chord_before_reanalyze_{stamp}.json"
+            self._result.save_json(out)
+            # 最新 8 世代のみ残す
+            old_files = sorted(bdir.glob("chord_before_reanalyze_*.json"), reverse=True)[8:]
+            for old in old_files:
+                old.unlink(missing_ok=True)
+            self._log_cb(f"上書き前の編集状態を自動バックアップしました: {out.name}")
+        except Exception as exc:
+            self._log_cb(f"警告: 上書き前バックアップ保存に失敗しました: {exc}")
+
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "result": copy.deepcopy(self._result),
+            "selected_index": int(self._selected_segment_index),
+            "playhead_sec": float(self._playhead_sec),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        prev_res: ChordAnalysisResult | None = snap.get("result")
+        self._result = copy.deepcopy(prev_res) if prev_res is not None else None
+        if self._result is not None:
+            n = len(self._result.segments)
+            sel = int(snap.get("selected_index", 0))
+            self._selected_segment_index = sel if 0 <= sel < n else (0 if n > 0 else -1)
+            audio_p = str(self._result.audio_path or "").strip()
+            if audio_p and Path(audio_p).is_file() and audio_p != self._loaded_audio_path:
+                try:
+                    self._audio_player.load_audio(audio_p, self._result.beat_times)
+                    self._loaded_audio_path = audio_p
+                except Exception:
+                    pass
+            refresh_all_candidates_with_context(self._result)
+            compute_chord_suspect_scores(self._result)
+            self._rebuild_chord_overlay()
+            if 0 <= self._selected_segment_index < n:
+                self._sync_editor_from_chord(
+                    self._result.segments[self._selected_segment_index].chord
+                )
+        else:
+            self._selected_segment_index = -1
+        self._playhead_sec = float(snap.get("playhead_sec", 0.0))
+        self.analysisChanged.emit()
+        self.segmentsChanged.emit()
+        self.selectionChanged.emit()
+        self.playbackChanged.emit()
 
     @Property(float, notify=playbackChanged)
     def playheadSec(self) -> float:
@@ -776,9 +997,10 @@ class ChordAnalysisBridge(QObject):
 
     @Slot()
     def refreshTracks(self) -> None:
-        """SoundCraft からオーディオトラック一覧を取得する。"""
+        """SoundCraft からオーディオおよび併用候補 MIDI トラック一覧を取得する。"""
         if self._busy:
             return
+        self._log_ui("refreshTracks")
         port = int(self._get_port())
 
         def worker() -> None:
@@ -788,19 +1010,30 @@ class ChordAnalysisBridge(QObject):
                     self._log_cb("SoundCraft が未起動のため起動します...")
                     client.launch()
                 session = client.session_inspect("summary")
+                all_tracks = session.get("tracks", [])
                 audio_tracks = [
                     {
                         "id": int(t["id"]),
                         "name": str(t.get("name", f"Track {t['id']}")),
                         "kind": str(t.get("kind", "")),
                     }
-                    for t in session.get("tracks", [])
+                    for t in all_tracks
                     if "id" in t and t.get("kind") == "audio"
                 ]
-                self._tracksLoaded.emit(audio_tracks)
+                midi_tracks = [
+                    {
+                        "id": int(t["id"]),
+                        "name": str(t.get("name", f"Track {t['id']}")),
+                        "kind": str(t.get("kind", "")),
+                        "muted": bool(t.get("mute", False)),
+                    }
+                    for t in all_tracks
+                    if "id" in t and t.get("kind") in {"instrument", "midi"}
+                ]
+                self._tracksLoaded.emit({"audio": audio_tracks, "midi": midi_tracks})
             except (SoundCraftError, OSError) as exc:
-                self._log_cb(f"オーディオトラック一覧の取得に失敗しました: {exc}")
-                self._tracksLoaded.emit([])
+                self._log_cb(f"トラック一覧の取得に失敗しました: {exc}")
+                self._tracksLoaded.emit({"audio": [], "midi": []})
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -848,10 +1081,16 @@ class ChordAnalysisBridge(QObject):
 
     @Slot()
     def analyzeChords(self) -> None:
-        """選択中オーディオトラック（またはローカル音声）のコードを自動検出する。"""
+        """選択中オーディオトラック（＋任意で併用 MIDI トラック）からコードを自動検出する。"""
         if self._busy:
             return
-        self._log_ui("analyzeChords")
+        selected_midi = [
+            (int(item["id"]), str(item["name"]))
+            for item in self._midi_track_items
+            if item.get("checked")
+        ]
+        self._log_ui("analyzeChords", f"midi_tracks={[tid for tid, _ in selected_midi]}")
+        self._save_reanalyze_backup("コード再検出")
         selected_track = (
             self._audio_tracks[self._selected_audio_track_index]
             if 0 <= self._selected_audio_track_index < len(self._audio_tracks)
@@ -875,25 +1114,47 @@ class ChordAnalysisBridge(QObject):
             tempo_events: list[tuple[int, float]] | None = None
             sample_rate = 48000
             beats_per_bar = 4
+            midi_notes: list[tuple[float, float, int, int]] | None = None
             try:
+                client = SoundCraftClient(port=port)
+                session: dict[str, Any] | None = None
                 if selected_track is not None:
-                    client = SoundCraftClient(port=port)
                     target_path, session = self._resolve_session_audio_for_chord(
                         client, selected_track, fallback_path
                     )
-                    if session is not None:
-                        sample_rate = int(session.get("sample_rate", 48000))
-                        tempo_events = _parse_tempo_events(session)
-                        meters = session.get("meter", [])
-                        if meters:
-                            beats_per_bar = int(meters[0].get("numerator", 4))
+                elif selected_midi:
+                    client.ensure_connected()
+                    session = client.session_inspect("summary")
 
-                self._log_cb(f"コード検出を実行中: {target_path}")
+                if session is not None:
+                    sample_rate = int(session.get("sample_rate", 48000))
+                    tempo_events = _parse_tempo_events(session)
+                    meters = session.get("meter", [])
+                    if meters:
+                        beats_per_bar = int(meters[0].get("numerator", 4))
+
+                if selected_midi:
+                    midi_ids = [tid for tid, _ in selected_midi]
+                    midi_names = ", ".join(name for _, name in selected_midi)
+                    self._log_cb(f"併用 MIDI トラックからノートを取得中: {midi_names}")
+                    midi_notes = collect_tracks_midi_notes_sec(
+                        client,
+                        midi_ids,
+                        tempo_events,
+                        sample_rate,
+                        log_cb=self._log_cb,
+                    )
+
+                mode_desc = (
+                    f"音声 + MIDI 併用 ({len(midi_notes)} ノート)" if midi_notes else "音声のみ"
+                )
+                self._log_cb(f"コード検出を実行中 [{mode_desc}]: {target_path}")
                 res = analyze_audio_chords(
                     target_path,
                     tempo_events=tempo_events,
                     session_sample_rate=sample_rate,
                     beats_per_bar=beats_per_bar,
+                    midi_notes=midi_notes,
                 )
                 self._analysisDone.emit(res, target_path)
             except Exception as exc:
@@ -1023,6 +1284,27 @@ class ChordAnalysisBridge(QObject):
         """Chord Editor で組み立てたコードを選択区間へ確定適用する。"""
         self.applyChordToSelectedSegment(self.editorChordName)
 
+    @Slot()
+    def revertSelectedToPrePredictChord(self) -> None:
+        """先読みで上書きされた選択区間を、先読み前の検出コードに戻して確定する。"""
+        self.revertSegmentToPrePredictChord(self._selected_segment_index)
+
+    @Slot(int)
+    def revertSegmentToPrePredictChord(self, seg_index: int) -> None:
+        """指定区間を先読み前の検出コードに戻して確定する。"""
+        if not self._result or not (0 <= seg_index < len(self._result.segments)):
+            return
+        seg = self._result.segments[seg_index]
+        pre_chord = str(seg.pre_predict_chord or seg.original_chord).strip()
+        if not pre_chord:
+            return
+        self._selected_segment_index = seg_index
+        self._log_ui(
+            "revertSegmentToPrePredictChord",
+            f"seg={seg_index + 1},pre={pre_chord},cur={seg.chord}",
+        )
+        self.applyChordToSelectedSegment(pre_chord)
+
     @Slot(str)
     def previewChord(self, chord_name: str) -> None:
         """指定コード名の構成音をピアノ音色で即時プレビュー再生する。"""
@@ -1045,23 +1327,33 @@ class ChordAnalysisBridge(QObject):
             "applyChordToSelectedSegment",
             f"seg={self._selected_segment_index + 1},chord={clean}",
         )
-        self._push_undo_snapshot()
-        seg.chord = clean
-        seg.confidence = 1.0
-        seg.predicted_by_edit = False
-        self._result.edited_until_index = max(
-            self._result.edited_until_index, self._selected_segment_index
-        )
-        predicted_count = 0
-        if self._auto_predict_ahead:
-            predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_all_candidates_with_context(self._result)
-        compute_chord_suspect_scores(self._result)
-        self._rebuild_chord_overlay()
+        rejected_pred: str | None = None
+        with undo_scope(
+            self._undo_manager,
+            "chord",
+            f"区間 {self._selected_segment_index + 1} のコード変更 ({clean})",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            rejected_pred = seg.record_prediction_feedback(clean)
+            seg.chord = clean
+            seg.confidence = 1.0
+            seg.mark_confirmed()
+            self._result.edited_until_index = max(
+                self._result.edited_until_index, self._selected_segment_index
+            )
+            predicted_count = 0
+            if self._auto_predict_ahead:
+                predicted_count = len(apply_edit_trend_ahead(self._result))
+            refresh_all_candidates_with_context(self._result)
+            compute_chord_suspect_scores(self._result)
+            self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
         self.previewChord(clean)
         msg = f"区間 {self._selected_segment_index + 1} のコードを「{clean}」に確定しました。"
+        if rejected_pred:
+            msg += f"（先読み前を優先学習: {clean}≠>{rejected_pred}）"
         if predicted_count > 0:
             msg += f"（傾向から右側 {predicted_count} 区間を先読み更新）"
         self._log_cb(msg)
@@ -1087,15 +1379,21 @@ class ChordAnalysisBridge(QObject):
             f"seg={self._selected_segment_index + 1},chord={clean},"
             f"dur={duration_beats:.3f},ref={ref_index + 1}",
         )
-        self._push_undo_snapshot()
-        info = apply_confirmed_chord_and_length(
-            self._result,
-            self._selected_segment_index,
-            clean,
-            duration_beats,
-            auto_predict_ahead=self._auto_predict_ahead,
-        )
-        self._rebuild_chord_overlay()
+        with undo_scope(
+            self._undo_manager,
+            "chord",
+            f"区間 {self._selected_segment_index + 1} へ既出コード＋長さ反映 ({clean})",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            info = apply_confirmed_chord_and_length(
+                self._result,
+                self._selected_segment_index,
+                clean,
+                duration_beats,
+                auto_predict_ahead=self._auto_predict_ahead,
+            )
+            self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
         self.previewChord(clean)
@@ -1113,22 +1411,23 @@ class ChordAnalysisBridge(QObject):
 
     @Slot()
     def undoLastChordEdit(self) -> None:
-        """直前のコード適用・長さ同時適用・分割を取り消す。"""
-        if not self._result or not self._undo_stack:
+        """直前のコード適用・長さ変更・分割・結合・再検出を元に戻す。"""
+        if self._busy:
             return
-        prev_segs, prev_bound, prev_sel = self._undo_stack.pop()
-        self._result.segments = prev_segs
-        self._result.edited_until_index = prev_bound
-        self._selected_segment_index = (
-            prev_sel if 0 <= prev_sel < len(prev_segs) else min(0, len(prev_segs) - 1)
-        )
-        refresh_all_candidates_with_context(self._result)
-        compute_chord_suspect_scores(self._result)
-        self._rebuild_chord_overlay()
-        self.segmentsChanged.emit()
-        self.selectionChanged.emit()
-        self._log_ui("undoLastChordEdit", f"seg={self._selected_segment_index + 1}")
-        self._log_cb("直前のコード編集・長さ変更を取り消しました。")
+        label = self._undo_manager.undo("chord")
+        if label:
+            self._log_ui("undoLastChordEdit", label)
+            self._log_cb(f"元に戻しました: {label}")
+
+    @Slot()
+    def redoLastChordEdit(self) -> None:
+        """元に戻したコード・境界編集・再検出を進め（やり直し）する。"""
+        if self._busy:
+            return
+        label = self._undo_manager.redo("chord")
+        if label:
+            self._log_ui("redoLastChordEdit", label)
+            self._log_cb(f"進めました（やり直し）: {label}")
 
     @Slot()
     def confirmUpToSelected(self) -> None:
@@ -1136,17 +1435,24 @@ class ChordAnalysisBridge(QObject):
         if not self._result or self._selected_segment_index < 0:
             return
         self._log_ui("confirmUpToSelected", f"seg={self._selected_segment_index + 1}")
-        self._result.edited_until_index = max(
-            self._result.edited_until_index, self._selected_segment_index
-        )
-        for i in range(self._result.edited_until_index + 1):
-            self._result.segments[i].predicted_by_edit = False
-        predicted_count = 0
-        if self._auto_predict_ahead:
-            predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_all_candidates_with_context(self._result)
-        compute_chord_suspect_scores(self._result)
-        self._rebuild_chord_overlay()
+        with undo_scope(
+            self._undo_manager,
+            "chord",
+            f"区間 {self._selected_segment_index + 1} まで確定保護",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._result.edited_until_index = max(
+                self._result.edited_until_index, self._selected_segment_index
+            )
+            for i in range(self._result.edited_until_index + 1):
+                self._result.segments[i].mark_confirmed()
+            predicted_count = 0
+            if self._auto_predict_ahead:
+                predicted_count = len(apply_edit_trend_ahead(self._result))
+            refresh_all_candidates_with_context(self._result)
+            compute_chord_suspect_scores(self._result)
+            self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
         msg = f"区間 {self._result.edited_until_index + 1} までを確定済みとして保護しました。"
@@ -1169,48 +1475,55 @@ class ChordAnalysisBridge(QObject):
             self._log_cb("分割後の区間が短すぎるため分割できません。")
             return
 
-        left_cands = _candidates_from_beat_scores(
-            self._result.beat_top_scores, seg.start_beat, mid_beat, seg.detected_candidates
-        )
-        right_cands = _candidates_from_beat_scores(
-            self._result.beat_top_scores, mid_beat, seg.end_beat, seg.detected_candidates
-        )
-        left = ChordSegment(
-            start_sec=seg.start_sec,
-            end_sec=mid_sec,
-            start_beat=seg.start_beat,
-            end_beat=mid_beat,
-            chord=seg.chord,
-            confidence=seg.confidence,
-            original_chord=seg.original_chord,
-            predicted_by_edit=False,
-            was_split=True,
-            detected_candidates=left_cands,
-        )
-        right = ChordSegment(
-            start_sec=mid_sec,
-            end_sec=seg.end_sec,
-            start_beat=mid_beat,
-            end_beat=seg.end_beat,
-            chord=right_cands[0].chord if right_cands else seg.chord,
-            confidence=seg.confidence,
-            original_chord=seg.original_chord,
-            predicted_by_edit=False,
-            was_split=True,
-            detected_candidates=right_cands,
-        )
-        self._result.segments[idx : idx + 1] = [left, right]
-        if idx <= self._result.edited_until_index:
-            self._result.edited_until_index += 1
-        else:
-            self._result.edited_until_index = idx + 1
-        self._selected_segment_index = idx
-        predicted_count = 0
-        if self._auto_predict_ahead:
-            predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_all_candidates_with_context(self._result)
-        compute_chord_suspect_scores(self._result)
-        self._rebuild_chord_overlay()
+        with undo_scope(
+            self._undo_manager,
+            "chord",
+            f"区間 {idx + 1} を {mid_beat:.2f}拍で分割",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            left_cands = _candidates_from_beat_scores(
+                self._result.beat_top_scores, seg.start_beat, mid_beat, seg.detected_candidates
+            )
+            right_cands = _candidates_from_beat_scores(
+                self._result.beat_top_scores, mid_beat, seg.end_beat, seg.detected_candidates
+            )
+            left = ChordSegment(
+                start_sec=seg.start_sec,
+                end_sec=mid_sec,
+                start_beat=seg.start_beat,
+                end_beat=mid_beat,
+                chord=seg.chord,
+                confidence=seg.confidence,
+                original_chord=seg.original_chord,
+                predicted_by_edit=False,
+                was_split=True,
+                detected_candidates=left_cands,
+            )
+            right = ChordSegment(
+                start_sec=mid_sec,
+                end_sec=seg.end_sec,
+                start_beat=mid_beat,
+                end_beat=seg.end_beat,
+                chord=right_cands[0].chord if right_cands else seg.chord,
+                confidence=seg.confidence,
+                original_chord=seg.original_chord,
+                predicted_by_edit=False,
+                was_split=True,
+                detected_candidates=right_cands,
+            )
+            self._result.segments[idx : idx + 1] = [left, right]
+            if idx <= self._result.edited_until_index:
+                self._result.edited_until_index += 1
+            else:
+                self._result.edited_until_index = idx + 1
+            self._selected_segment_index = idx
+            predicted_count = 0
+            if self._auto_predict_ahead:
+                predicted_count = len(apply_edit_trend_ahead(self._result))
+            refresh_all_candidates_with_context(self._result)
+            compute_chord_suspect_scores(self._result)
+            self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
 
@@ -1259,35 +1572,43 @@ class ChordAnalysisBridge(QObject):
         """指定インデックスの区間を直後の区間と結合する共通処理。"""
         if not self._result or idx < 0 or idx + 1 >= len(self._result.segments):
             return
-        self._push_undo_snapshot()
         cur = self._result.segments[idx]
         nxt = self._result.segments[idx + 1]
         prev_range = (
             f"[{cur.start_beat:.2f}→{cur.end_beat:.2f}拍]"
             f"+[{nxt.start_beat:.2f}→{nxt.end_beat:.2f}拍]"
         )
-        cur_orig = cur.original_chord or cur.chord
-        nxt_orig = nxt.original_chord or nxt.chord
-        cur.end_sec = nxt.end_sec
-        cur.end_beat = nxt.end_beat
-        cur.was_merged = True
-        cur.predicted_by_edit = False
-        cur.merged_from_originals = [cur_orig, nxt_orig]
-        cur.detected_candidates = _candidates_from_beat_scores(
-            self._result.beat_top_scores, cur.start_beat, cur.end_beat, cur.detected_candidates
-        )
-        del self._result.segments[idx + 1]
-        if idx + 1 <= self._result.edited_until_index:
-            self._result.edited_until_index = max(idx, self._result.edited_until_index - 1)
-        else:
-            self._result.edited_until_index = max(self._result.edited_until_index, idx)
-        self._selected_segment_index = idx
-        predicted_count = 0
-        if self._auto_predict_ahead:
-            predicted_count = len(apply_edit_trend_ahead(self._result))
-        refresh_all_candidates_with_context(self._result)
-        compute_chord_suspect_scores(self._result)
-        self._rebuild_chord_overlay()
+        with undo_scope(
+            self._undo_manager,
+            "chord",
+            f"区間 {idx + 1} と {idx + 2} を結合",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            cur = self._result.segments[idx]
+            nxt = self._result.segments[idx + 1]
+            cur_orig = cur.original_chord or cur.chord
+            nxt_orig = nxt.original_chord or nxt.chord
+            cur.end_sec = nxt.end_sec
+            cur.end_beat = nxt.end_beat
+            cur.was_merged = True
+            cur.mark_confirmed()
+            cur.merged_from_originals = [cur_orig, nxt_orig]
+            cur.detected_candidates = _candidates_from_beat_scores(
+                self._result.beat_top_scores, cur.start_beat, cur.end_beat, cur.detected_candidates
+            )
+            del self._result.segments[idx + 1]
+            if idx + 1 <= self._result.edited_until_index:
+                self._result.edited_until_index = max(idx, self._result.edited_until_index - 1)
+            else:
+                self._result.edited_until_index = max(self._result.edited_until_index, idx)
+            self._selected_segment_index = idx
+            predicted_count = 0
+            if self._auto_predict_ahead:
+                predicted_count = len(apply_edit_trend_ahead(self._result))
+            refresh_all_candidates_with_context(self._result)
+            compute_chord_suspect_scores(self._result)
+            self._rebuild_chord_overlay()
         self.segmentsChanged.emit()
         self.selectionChanged.emit()
         self._log_ui(
@@ -1414,6 +1735,11 @@ class ChordAnalysisBridge(QObject):
     @Slot(str)
     def loadChordJson(self, file_url_or_path: str) -> None:
         """保存済みのコード進行 JSON を読み込み、編集状態・波形を再開する。"""
+        self._load_chord_json_internal(file_url_or_path, write_backup=True)
+
+    def _load_chord_json_internal(
+        self, file_url_or_path: str, *, write_backup: bool = True
+    ) -> None:
         if self._busy:
             return
         raw = str(file_url_or_path).strip()
@@ -1421,6 +1747,12 @@ class ChordAnalysisBridge(QObject):
         if not local:
             return
         self._log_ui("loadChordJson", Path(local).name)
+        label = (
+            f"JSON 読込 ({Path(local).name})"
+            if write_backup
+            else f"バックアップ復元 ({Path(local).name})"
+        )
+        self._save_reanalyze_backup(label, write_file=write_backup)
         self._audio_player.stop()
         self._busy = True
         self.busyChanged.emit()
@@ -1445,6 +1777,7 @@ class ChordAnalysisBridge(QObject):
         if self._busy:
             return
         self._log_ui("restoreFromSoundCraftMarkers")
+        self._save_reanalyze_backup("マーカーから復元")
         selected_track = (
             self._audio_tracks[self._selected_audio_track_index]
             if 0 <= self._selected_audio_track_index < len(self._audio_tracks)
@@ -1503,3 +1836,15 @@ class ChordAnalysisBridge(QObject):
                 self._taskFinished.emit()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def restoreLatestBackup(self) -> None:
+        """直前のコード再検出・上書き前に自動保存したバックアップ JSON から編集状態を復旧する。"""
+        if self._busy:
+            return
+        latest = self._latest_backup_file()
+        if latest is None:
+            self._log_cb("復旧可能な再検出前バックアップが見つかりませんでした。")
+            return
+        self._log_ui("restoreLatestBackup", latest.name)
+        self._load_chord_json_internal(str(latest), write_backup=False)

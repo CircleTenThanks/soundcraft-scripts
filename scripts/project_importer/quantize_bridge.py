@@ -9,6 +9,7 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from scripts.common.soundcraft_client import SoundCraftClient, SoundCraftError
 from scripts.common.state_store import get_ui_section, update_ui_section
+from scripts.common.undo_manager import UndoRedoManager, undo_scope
 from scripts.project_importer.midi_quantizer import (
     MidiCCEvent,
     MidiTrackData,
@@ -45,12 +46,14 @@ class MidiQuantizeBridge(QObject):
         log_callback: Any,
         get_port_callback: Any,
         ui_log_callback: Any = None,
+        undo_manager: UndoRedoManager | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_cb = log_callback
         self._get_port = get_port_callback
         self._log_ui_cb = ui_log_callback
+        self._undo_manager: UndoRedoManager = undo_manager or UndoRedoManager()
 
         self._tracks: list[dict[str, Any]] = []
         self._track_labels: list[str] = ["(MIDI トラック未取得)"]
@@ -193,10 +196,55 @@ class MidiQuantizeBridge(QObject):
     def gridIndex(self) -> int:
         return self._grid_index
 
+    def _capture_undo_state(self) -> dict[str, Any]:
+        return {
+            "grid_index": int(self._grid_index),
+            "dotted": bool(self._dotted),
+            "tuplet_n": int(self._tuplet_n),
+            "soft_quantize": bool(self._soft_quantize),
+            "strength_pct": float(self._strength_pct),
+            "swing_pct": float(self._swing_pct),
+            "catch_range_ticks": int(self._catch_range_ticks),
+            "safe_range_ticks": int(self._safe_range_ticks),
+            "rough_ticks": int(self._rough_ticks),
+            "length_quantize": bool(self._length_quantize),
+            "enable_quantize": bool(self._enable_quantize),
+            "enable_dedup": bool(self._enable_dedup),
+            "enable_sustain": bool(self._enable_sustain),
+            "enable_octave_5voice": bool(self._enable_octave_5voice),
+            "mute_source": bool(self._mute_source),
+        }
+
+    def _restore_undo_state(self, snap: dict[str, Any]) -> None:
+        self._grid_index = int(snap.get("grid_index", 4))
+        self._dotted = bool(snap.get("dotted", False))
+        self._tuplet_n = int(snap.get("tuplet_n", 0))
+        self._soft_quantize = bool(snap.get("soft_quantize", False))
+        self._strength_pct = float(snap.get("strength_pct", 60.0))
+        self._swing_pct = float(snap.get("swing_pct", 0.0))
+        self._catch_range_ticks = int(snap.get("catch_range_ticks", 0))
+        self._safe_range_ticks = int(snap.get("safe_range_ticks", 0))
+        self._rough_ticks = int(snap.get("rough_ticks", 0))
+        self._length_quantize = bool(snap.get("length_quantize", False))
+        self._enable_quantize = bool(snap.get("enable_quantize", True))
+        self._enable_dedup = bool(snap.get("enable_dedup", True))
+        self._enable_sustain = bool(snap.get("enable_sustain", True))
+        self._enable_octave_5voice = bool(snap.get("enable_octave_5voice", True))
+        self._mute_source = bool(snap.get("mute_source", True))
+        self.paramsChanged.emit()
+        self._save_state()
+
     @gridIndex.setter
     def gridIndex(self, value: int) -> None:
         if 0 <= value < len(GRID_TYPES) and self._grid_index != value:
-            self._grid_index = value
+            with undo_scope(
+                self._undo_manager,
+                "quantize",
+                f"グリッド変更 ({GRID_TYPES[value]})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._grid_index = value
             self.paramsChanged.emit()
 
     @Property(bool, notify=paramsChanged)
@@ -207,7 +255,14 @@ class MidiQuantizeBridge(QObject):
     def dotted(self, value: bool) -> None:
         val = bool(value)
         if self._dotted != val:
-            self._dotted = val
+            with undo_scope(
+                self._undo_manager,
+                "quantize",
+                "付点設定変更",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._dotted = val
             self.paramsChanged.emit()
 
     @Property(int, notify=paramsChanged)
@@ -218,7 +273,14 @@ class MidiQuantizeBridge(QObject):
     def tupletN(self, value: int) -> None:
         val = max(0, min(11, int(value)))
         if self._tuplet_n != val:
-            self._tuplet_n = val
+            with undo_scope(
+                self._undo_manager,
+                "quantize",
+                f"連符設定変更 ({val})",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._tuplet_n = val
             self.paramsChanged.emit()
 
     @Property(bool, notify=paramsChanged)
@@ -229,7 +291,14 @@ class MidiQuantizeBridge(QObject):
     def softQuantize(self, value: bool) -> None:
         val = bool(value)
         if self._soft_quantize != val:
-            self._soft_quantize = val
+            with undo_scope(
+                self._undo_manager,
+                "quantize",
+                "ソフトクオンタイズ変更",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._soft_quantize = val
             self.paramsChanged.emit()
 
     @Property(float, notify=paramsChanged)
@@ -240,7 +309,14 @@ class MidiQuantizeBridge(QObject):
     def strengthPct(self, value: float) -> None:
         val = max(0.0, min(100.0, float(value)))
         if abs(self._strength_pct - val) > 1e-6:
-            self._strength_pct = val
+            with undo_scope(
+                self._undo_manager,
+                "quantize",
+                f"クオンタイズ強度変更 ({val:.0f}%)",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._strength_pct = val
             self.paramsChanged.emit()
 
     @Property(float, notify=paramsChanged)
@@ -251,7 +327,14 @@ class MidiQuantizeBridge(QObject):
     def swingPct(self, value: float) -> None:
         val = max(0.0, min(100.0, float(value)))
         if abs(self._swing_pct - val) > 1e-6:
-            self._swing_pct = val
+            with undo_scope(
+                self._undo_manager,
+                "quantize",
+                f"スイング変更 ({val:.0f}%)",
+                self._capture_undo_state,
+                self._restore_undo_state,
+            ):
+                self._swing_pct = val
             self.paramsChanged.emit()
 
     @Property(int, notify=paramsChanged)
@@ -419,16 +502,23 @@ class MidiQuantizeBridge(QObject):
     def resetParams(self) -> None:
         """クオンタイズ設定を既定値へリセットする。"""
         self._log_ui("resetParams")
-        self._grid_index = 4
-        self._dotted = False
-        self._tuplet_n = 0
-        self._soft_quantize = False
-        self._strength_pct = 60.0
-        self._swing_pct = 0.0
-        self._catch_range_ticks = 0
-        self._safe_range_ticks = 0
-        self._rough_ticks = 0
-        self._length_quantize = False
+        with undo_scope(
+            self._undo_manager,
+            "quantize",
+            "クオンタイズ設定をリセット",
+            self._capture_undo_state,
+            self._restore_undo_state,
+        ):
+            self._grid_index = 4
+            self._dotted = False
+            self._tuplet_n = 0
+            self._soft_quantize = False
+            self._strength_pct = 60.0
+            self._swing_pct = 0.0
+            self._catch_range_ticks = 0
+            self._safe_range_ticks = 0
+            self._rough_ticks = 0
+            self._length_quantize = False
         self.paramsChanged.emit()
         self._log_cb("クオンタイズパラメータをリセットしました。")
 

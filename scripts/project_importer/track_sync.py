@@ -1045,6 +1045,187 @@ def refine_sync_by_beat_average(
     return adjusted_clips
 
 
+SYNC_UNDO_HISTORY_PATH = CACHE_DIR / "sync_undo_history.json"
+MAX_SYNC_UNDO_HISTORY = 20
+
+
+def load_sync_undo_history(
+    history_path: Path = SYNC_UNDO_HISTORY_PATH,
+) -> list[dict[str, Any]]:
+    """保存済みのトラック同期 Undo 履歴リストを古い順で読み込む。"""
+    if not history_path.exists():
+        return []
+    try:
+        data = json.loads(history_path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [entry for entry in data if isinstance(entry, dict)]
+    except (OSError, json.JSONDecodeError):
+        return []
+    return []
+
+
+def _save_sync_undo_history(
+    history: list[dict[str, Any]],
+    history_path: Path = SYNC_UNDO_HISTORY_PATH,
+) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    trimmed = history[-MAX_SYNC_UNDO_HISTORY:]
+    history_path.write_text(
+        json.dumps(trimmed, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def get_latest_sync_undo_summary(
+    history_path: Path = SYNC_UNDO_HISTORY_PATH,
+) -> tuple[bool, str]:
+    """元に戻せる同期履歴の有無と、UI 表示用の要約文字列を返す。"""
+    history = load_sync_undo_history(history_path)
+    if not history:
+        return False, ""
+    latest = history[-1]
+    tracks = latest.get("tracks", [])
+    names = ", ".join(str(t.get("track_name", f"Track {t.get('track_id')}")) for t in tracks)
+    ts = str(latest.get("timestamp", ""))
+    return True, f"{names} ({ts} / 履歴 {len(history)}件)"
+
+
+def _create_sync_undo_snapshot(
+    client: SoundCraftClient,
+    target_track_ids: list[int],
+    *,
+    history_path: Path = SYNC_UNDO_HISTORY_PATH,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """同期編集前に各対象トラックのプレイリストを複製バックアップして履歴へ記録する。"""
+    history = load_sync_undo_history(history_path)
+    stamp = time.strftime("%H:%M:%S")
+    entry_seq = len(history) + 1
+    track_entries: list[dict[str, Any]] = []
+
+    for tid in target_track_ids:
+        tr = client.track_inspect(tid)
+        track_name = str(tr.get("name", f"Track {tid}"))
+        pre_playlist = str(tr.get("playlist") or track_name)
+        pre_clip_count = len(tr.get("clips", []))
+        backup_name = f"同期前 ({stamp} #{entry_seq})"
+
+        client.execute(
+            "track.playlist_duplicate",
+            {"tracks": [tid], "name": backup_name},
+        )
+        # duplicate 後は新しいバックアップ側がアクティブになるため、
+        # 元のプレイリストへ戻してから同期編集を適用する
+        client.execute(
+            "track.playlist_select",
+            {"tracks": [tid], "name": pre_playlist},
+        )
+        track_entries.append(
+            {
+                "track_id": int(tid),
+                "track_name": track_name,
+                "pre_playlist": pre_playlist,
+                "backup_playlist": backup_name,
+                "pre_clip_count": pre_clip_count,
+            }
+        )
+
+    entry: dict[str, Any] = {
+        "id": f"{time.strftime('%Y%m%d_%H%M%S')}_{entry_seq}",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "tracks": track_entries,
+    }
+    history.append(entry)
+    _save_sync_undo_history(history, history_path)
+    if log_cb is not None:
+        names = ", ".join(str(t["track_name"]) for t in track_entries)
+        log_cb(f"同期前の状態をバックアップしました（{names} / 元に戻す履歴 {len(history)} 件）。")
+    return entry
+
+
+def restore_last_sync(
+    client: SoundCraftClient,
+    *,
+    history_path: Path = SYNC_UNDO_HISTORY_PATH,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """直前の同期反映で変更された対象トラックを、同期前プレイリストへ復元する。"""
+
+    def log(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    history = load_sync_undo_history(history_path)
+    if not history:
+        raise ValueError(
+            "元に戻せる同期履歴がありません。先に「SoundCraft に同期を反映」を"
+            "実行した後に利用してください。"
+        )
+
+    if client.ensure_connected():
+        log(f"SoundCraft を起動しました (port={client.port})")
+
+    entry = history[-1]
+    track_specs = entry.get("tracks", [])
+    if not track_specs:
+        raise ValueError(
+            "同期バックアップ情報に復元対象トラックが含まれていません。"
+            "手動で SoundCraft のプレイリストから「同期前 (...)」を選択してください。"
+        )
+
+    session = client.session_inspect("summary")
+    existing_ids = {int(t["id"]) for t in session.get("tracks", []) if "id" in t}
+    missing = [
+        f"{t.get('track_name', '?')} (id:{t.get('track_id')})"
+        for t in track_specs
+        if int(t.get("track_id", -1)) not in existing_ids
+    ]
+    if missing:
+        raise ValueError(
+            "現在の SoundCraft セッションに対象トラックが見つからないため復元できません: "
+            + ", ".join(missing)
+            + "。\n別プロジェクトを開いている場合は、"
+            "元のセッションを開き直してから再試行してください。"
+        )
+
+    restored: list[str] = []
+    for spec in track_specs:
+        tid = int(spec["track_id"])
+        track_name = str(spec.get("track_name", f"Track {tid}"))
+        backup_name = str(spec["backup_playlist"])
+        pre_clips = int(spec.get("pre_clip_count", 0))
+        try:
+            client.execute(
+                "track.playlist_select",
+                {"tracks": [tid], "name": backup_name},
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"トラック {track_name} (id:{tid}) のバックアッププレイリスト「{backup_name}」"
+                f"への切り替えに失敗しました ({exc})。SoundCraft 上で対象トラックのプレイリストが"
+                "削除されていないか確認してください。"
+            ) from exc
+        restored.append(track_name)
+        log(
+            f"トラック {tid} ({track_name}): 「{backup_name}」へ復元しました"
+            f"（元のクリップ数: {pre_clips}）"
+        )
+
+    client.execute("edit.select", {"clips": [], "tracks": [], "start": 0, "end": 0})
+    history.pop()
+    _save_sync_undo_history(history, history_path)
+    ts = str(entry.get("timestamp", ""))
+    log(
+        f"同期の復元完了: {', '.join(restored)} を {ts} 実行前の状態へ戻しました"
+        f"（残りの元に戻す履歴: {len(history)} 件）。"
+    )
+    return {
+        "restored_tracks": restored,
+        "timestamp": ts,
+        "remaining_count": len(history),
+    }
+
+
 def apply_sync_plan(
     client: SoundCraftClient,
     plan: SyncPlan,
@@ -1052,6 +1233,7 @@ def apply_sync_plan(
     refine_to_beat: bool | None = None,
     refine_mode: str = "audio_onset",
     log_cb: Callable[[str], None] | None = None,
+    history_path: Path = SYNC_UNDO_HISTORY_PATH,
 ) -> int:
     """Dry-Run で作成した同期計画に基づき、全対象トラックへ同期編集を適用する。"""
 
@@ -1064,6 +1246,13 @@ def apply_sync_plan(
 
     if client.ensure_connected():
         log(f"SoundCraft を起動しました (port={client.port})")
+
+    _create_sync_undo_snapshot(
+        client,
+        plan.target_track_ids,
+        history_path=history_path,
+        log_cb=log_cb,
+    )
 
     ordered_blocks = sorted(plan.blocks, key=lambda b: b.target_start_sample)
     # 先頭ブロックは先頭(0)を切り離さずにそのまま移動するため、2番目以降の境界のみ分割する

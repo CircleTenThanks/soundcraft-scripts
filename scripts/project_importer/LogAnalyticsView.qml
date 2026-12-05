@@ -16,35 +16,43 @@ Item {
             Layout.fillWidth: true
             title: "集計フィルタ・操作"
 
-            RowLayout {
+            Flow {
                 anchors.fill: parent
                 spacing: 10
 
-                Label {
-                    text: "集計期間:"
-                }
+                RowLayout {
+                    spacing: 6
 
-                ComboBox {
-                    Layout.preferredWidth: 190
-                    currentIndex: root.analyticsBridge.periodIndex
-                    enabled: !root.analyticsBridge.busy
-                    model: root.analyticsBridge.periodLabels
-                    onActivated: function (idx) {
-                        root.analyticsBridge.periodIndex = idx;
+                    Label {
+                        text: "集計期間:"
+                    }
+
+                    ComboBox {
+                        Layout.preferredWidth: 190
+                        currentIndex: root.analyticsBridge.periodIndex
+                        enabled: !root.analyticsBridge.busy
+                        model: root.analyticsBridge.periodLabels
+                        onActivated: function (idx) {
+                            root.analyticsBridge.periodIndex = idx;
+                        }
                     }
                 }
 
-                Label {
-                    text: "画面絞込:"
-                }
+                RowLayout {
+                    spacing: 6
 
-                ComboBox {
-                    Layout.fillWidth: true
-                    currentIndex: root.analyticsBridge.selectedTabIndex
-                    enabled: !root.analyticsBridge.busy
-                    model: root.analyticsBridge.tabFilterLabels
-                    onActivated: function (idx) {
-                        root.analyticsBridge.selectedTabIndex = idx;
+                    Label {
+                        text: "画面絞込:"
+                    }
+
+                    ComboBox {
+                        Layout.preferredWidth: 220
+                        currentIndex: root.analyticsBridge.selectedTabIndex
+                        enabled: !root.analyticsBridge.busy
+                        model: root.analyticsBridge.tabFilterLabels
+                        onActivated: function (idx) {
+                            root.analyticsBridge.selectedTabIndex = idx;
+                        }
                     }
                 }
 
